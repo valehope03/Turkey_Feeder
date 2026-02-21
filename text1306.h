@@ -26,6 +26,7 @@ class TextDisplay {
         void init(int i2cSpeed);
         void inverted(bool invert);
         void write(int line, char * buffer);
+        void writePos(int line, char * buffer, int pos);
         //void writeCol(int line, int col, char* buffer);
         void clearLine(int line);
         void colClear(int line, int col);

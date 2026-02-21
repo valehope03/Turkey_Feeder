@@ -22,10 +22,10 @@ void TextDisplay::init(int i2cSpeed){
     }
     Wire.beginTransmission(0x3C);
     Wire.write(0x00);
-    Wire.write(0xAF);
-    Wire.write(0x20);
-    Wire.write(0x02);
-    Wire.write(0xA0); //Segment remap disabled
+    Wire.write(0xAF); // Set Display ON
+    Wire.write(0x20); // Set Horizontal Addressing
+    Wire.write(0x02); // Horizontal Addressing type = PAGE
+    Wire.write(0xA0); // Segment remap disabled
     _flipped = false;
     Wire.endTransmission();
 }
@@ -44,6 +44,7 @@ void TextDisplay::inverted(bool invert){
     }
 }
 
+// This will write a full line on the display
 void TextDisplay::write(int line, char * buffer){
   if (C_LinesPerChar == 2){
     line = line << 1;
@@ -52,7 +53,7 @@ void TextDisplay::write(int line, char * buffer){
     return;
   }
   char size = strlen(buffer);
-  for(int i = 0; i < C_MaxCharPerRow; i++){//i < size || i < C_MaxCharPerRow; i++){
+  for(int i = 0; i < C_MaxCharPerRow; i++){
     if (i < size) {
     _writeChar(line, i, buffer[i]);
     }
@@ -60,23 +61,40 @@ void TextDisplay::write(int line, char * buffer){
       _writeChar(line, i, ' ');
     }
   }
-  
-  /*if ((C_MaxCharPerRow * C_ColLen) < C_DisplayColWidth){
-    byte buffer[C_LinesPerChar];
-    for (byte i=0; i<=C_LinesPerChar; i++){
-      buffer[i] = 0x00;
-    }
-    for (int i = (C_MaxCharPerRow * C_ColLen) + 1; i < (C_DisplayColWidth - (C_MaxCharPerRow * C_ColLen)); i++){
-      writeCol(line, i, buffer[C_LinesPerChar]);
-    }
-  }*/
 
   // Fill the rest of the display line if we didn't with the characters
-  if ((C_MaxCharPerRow * C_ColLen) < C_DisplayColWidth){
+  /*if ((C_MaxCharPerRow * C_ColLen) < C_DisplayColWidth){
     for (byte i = (C_MaxCharPerRow * C_ColLen);i<C_DisplayColWidth;i++) {
       colClear(line, i);
     }
+  }*/
+}
+
+// This will write content starting from the specified position on the line.
+// If too many characters are provided they will be ignored.
+void TextDisplay::writePos(int line, char * buffer, int pos){
+  if (C_LinesPerChar == 2){
+    line = line << 1;
   }
+  if(line < 0 || line > C_MaxLines){
+    return;
+  }
+  char size = strlen(buffer);
+  for(int i = pos; i < C_MaxCharPerRow; i++){
+    if ((i - pos) < size) {
+    _writeChar(line, i, buffer[i - pos]);
+    }
+    else {
+      _writeChar(line, i, ' ');
+    }
+  }
+
+  // Fill the rest of the display line if we didn't with the characters
+  /*if ((C_MaxCharPerRow * C_ColLen) < C_DisplayColWidth){
+    for (byte i = (C_MaxCharPerRow * C_ColLen);i<C_DisplayColWidth;i++) {
+      colClear(line, i);
+    }
+  }*/
 }
 
 void TextDisplay::clearLine(int line){
@@ -169,7 +187,7 @@ void TextDisplay::_writeChar(int line, int col, char buffer){
 
       col = colIndex * C_ColLen;
       /* Add one pixel to account for misalignment. */
-      //col++;
+      col++;
       char columnLowerNibble = col & 0x0F;
       char columnHigherNibble = ((col & 0xF0) >> 4) + 0x10;
       if(_flipped){
@@ -199,34 +217,6 @@ void TextDisplay::_writeChar(int line, int col, char buffer){
     }
 }
 
-/*void TextDisplay::writeCol(int line, int col, char* buffer){
-    int lineIndex = line;
-
-    for(int j=0;j<C_LinesPerChar;j++){
-      char columnLowerNibble = col & 0x0F;
-      char columnHigherNibble = ((col & 0xF0) >> 4) + 0x10;
-      if(_flipped){
-        lineIndex = C_MaxLines - (line + j);
-      }
-      else {
-        lineIndex = line + j;
-      }
-      int page = lineIndex + 0xB0;
-
-      Wire.beginTransmission(0x3C);
-      Wire.write(0x00);
-      Wire.write(columnLowerNibble);
-      Wire.write(columnHigherNibble);
-      Wire.write(page);
-      Wire.endTransmission();
-
-      Wire.beginTransmission(0x3C);
-      Wire.write(0x40);
-      Wire.write(buffer[j]);
-      Wire.endTransmission();
-    }
-}*/
-
 void TextDisplay::colClear(int line, int col){
     int lineIndex = line;
 
@@ -246,9 +236,6 @@ void TextDisplay::colClear(int line, int col){
       Wire.write(columnLowerNibble);
       Wire.write(columnHigherNibble);
       Wire.write(page);
-      Wire.endTransmission();
-
-      Wire.beginTransmission(0x3C);
       Wire.write(0x40);
       Wire.write(0x00);
       Wire.endTransmission();
