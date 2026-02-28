@@ -45,56 +45,102 @@ void TextDisplay::inverted(bool invert){
 }
 
 // This will write a full line on the display
-void TextDisplay::write(int line, char * buffer){
+void TextDisplay::write(int line, const char * buffer){
+  bool readFlag = true;
   if (C_LinesPerChar == 2){
     line = line << 1;
   }
   if(line < 0 || line > C_MaxLines){
     return;
   }
-  char size = strlen(buffer);
+
+  char c;
   for(int i = 0; i < C_MaxCharPerRow; i++){
-    if (i < size) {
-    _writeChar(line, i, buffer[i]);
+    // Read until we get the end of string null, then fill with spaces
+    if (readFlag) {
+      c = buffer[i];
+      if (c == '\0') {
+        c = ' ';
+        readFlag = false;
+      }
     }
-    else {
-      _writeChar(line, i, ' ');
-    }
+    _writeChar(line, i, c);
+  }
+}
+
+// PROGMEM friendly version
+void TextDisplay::write(int line, const __FlashStringHelper * buffer){
+  bool readFlag = true;
+  if (C_LinesPerChar == 2){
+    line = line << 1;
+  }
+  if(line < 0 || line > C_MaxLines){
+    return;
   }
 
-  // Fill the rest of the display line if we didn't with the characters
-  /*if ((C_MaxCharPerRow * C_ColLen) < C_DisplayColWidth){
-    for (byte i = (C_MaxCharPerRow * C_ColLen);i<C_DisplayColWidth;i++) {
-      colClear(line, i);
+  PGM_P p = reinterpret_cast<PGM_P>(buffer);
+  char c;
+  for(int i = 0; i < C_MaxCharPerRow; i++){
+    // Read until we get the end of string null, then fill with spaces
+    if (readFlag) {
+      c = pgm_read_byte(p + i);
+      if (c == '\0') {
+        c = ' ';
+        readFlag = false;
+      }
     }
-  }*/
+    _writeChar(line, i, c);
+  }
 }
 
 // This will write content starting from the specified position on the line.
 // If too many characters are provided they will be ignored.
-void TextDisplay::writePos(int line, char * buffer, int pos){
+void TextDisplay::write(int line, const char * buffer, int pos){
   if (C_LinesPerChar == 2){
     line = line << 1;
   }
   if(line < 0 || line > C_MaxLines){
     return;
   }
-  char size = strlen(buffer);
-  for(int i = pos; i < C_MaxCharPerRow; i++){
-    if ((i - pos) < size) {
-    _writeChar(line, i, buffer[i - pos]);
+
+  for(int i = 0; i < C_MaxCharPerRow - pos; i++){
+    char c = buffer[i];
+    if (c == '\0') {
+      break;
     }
-    else {
-      _writeChar(line, i, ' ');
-    }
+    _writeChar(line, pos + i, c);
+  }
+}
+
+// PROGMEM friendly version
+void TextDisplay::write(int line, const __FlashStringHelper * buffer, int pos){
+  if (C_LinesPerChar == 2){
+    line = line << 1;
+  }
+  if(line < 0 || line > C_MaxLines){
+    return;
   }
 
-  // Fill the rest of the display line if we didn't with the characters
-  /*if ((C_MaxCharPerRow * C_ColLen) < C_DisplayColWidth){
-    for (byte i = (C_MaxCharPerRow * C_ColLen);i<C_DisplayColWidth;i++) {
-      colClear(line, i);
+  PGM_P p = reinterpret_cast<PGM_P>(buffer);
+
+  for(int i = 0; i < C_MaxCharPerRow - pos; i++){
+    char c = pgm_read_byte(p + i);
+    if (c == '\0') {
+      break;
     }
-  }*/
+    _writeChar(line, pos + i, c);
+  }
+}
+
+// Now handle single char writes
+void TextDisplay::writeChar(int line, char c, int pos){
+  if (C_LinesPerChar == 2){
+    line = line << 1;
+  }
+  if(line < 0 || line > C_MaxLines){
+    return;
+  }
+  _writeChar(line, pos, c);
 }
 
 void TextDisplay::clearLine(int line){

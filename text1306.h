@@ -3,6 +3,7 @@
 
 #include "Arduino.h"
 #include "Wire.h"
+#include <avr/pgmspace.h>
 
 //#define FONT_6X6
 
@@ -25,8 +26,11 @@ class TextDisplay {
         TextDisplay();
         void init(int i2cSpeed);
         void inverted(bool invert);
-        void write(int line, char * buffer);
-        void writePos(int line, char * buffer, int pos);
+        void write(int line, const char * buffer);
+        void write(int line, const char * buffer, int pos);
+        void write(int line, const __FlashStringHelper * buffer);
+        void write(int line, const __FlashStringHelper * buffer, int pos);
+        void writeChar(int line, char c, int pos);
         //void writeCol(int line, int col, char* buffer);
         void clearLine(int line);
         void colClear(int line, int col);
