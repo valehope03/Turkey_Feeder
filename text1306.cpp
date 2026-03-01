@@ -189,7 +189,15 @@ void TextDisplay::_writeChar(int line, int col, char buffer){
     int colIndex = col;
 
     for(int j=0;j<C_LinesPerChar;j++){
-      if (C_LinesPerChar == 2){
+      #ifdef FONT_6X6
+        // Make sure extended ASCII wasn't sent
+        if (buffer > 127){
+          charIndex = ' ';
+        }
+        else{
+          charIndex = buffer;
+        }
+      #else
         // Spaces are in memory addr 0
         if (buffer == ' ' ){
           charIndex = 0;
@@ -206,28 +214,16 @@ void TextDisplay::_writeChar(int line, int col, char buffer){
         else{
           charIndex = buffer - C_font7x16Offset;
         }
-      }
-      else{
-        // Make sure extended ASCII wasn't sent
-        if (buffer > 127){
-          charIndex = ' ';
-        }
-        else{
-          charIndex = buffer;
-        }
-      }
+      #endif
       
       for(int i = 0; i < C_ColLen; i++){
-          if (C_LinesPerChar == 2){
-            fontBuffer[i] = pgm_read_byte( &font_7x16[charIndex][i + (j * (C_ColLen - 1))]);
-          }
-          else{
+          #ifdef FONT_6X6
             fontBuffer[i] = pgm_read_byte( &font[charIndex][i]);
-          }
+          #else
+            fontBuffer[i] = pgm_read_byte( &font_7x16[charIndex][i + (j * (C_ColLen - 1))]);
+          #endif
           if(_flipped){
             fontBuffer[i] = reverse(fontBuffer[i]);
-          } else {
-            fontBuffer[i] = fontBuffer[i];
           }
       }
 
@@ -245,14 +241,12 @@ void TextDisplay::_writeChar(int line, int col, char buffer){
       int page = lineIndex + 0xB0;
 
       Wire.beginTransmission(0x3C);
-      Wire.write(0x00);
+      Wire.write(0x00);               // Command Mode
       Wire.write(columnLowerNibble);
       Wire.write(columnHigherNibble);
       Wire.write(page);
-      Wire.endTransmission();
-
-      Wire.beginTransmission(0x3C);
-      Wire.write(0x40);
+      Wire.write(0x40);               // Data Mode
+      // Save memory by writing a blank column first rather than storing into PROM
       if (C_LinesPerChar == 2 ){
         Wire.write(0x00);
       }
@@ -260,6 +254,103 @@ void TextDisplay::_writeChar(int line, int col, char buffer){
           Wire.write(fontBuffer[i]);
       }
       Wire.endTransmission();
+    }
+}
+
+// From ChatGPT conversation
+void TextDisplay::writeLineStream(int line, const char* text)
+{
+    _streamLineCore(line, text, false);
+}
+
+void TextDisplay::writeLineStream(int line, const __FlashStringHelper* ifsh)
+{
+    _streamLineCore(line, (const char*)ifsh, true);
+}
+
+void TextDisplay::_streamLineCore(int line, const char* text, bool fromProgmem)
+{
+    if (C_LinesPerChar == 2)
+        line <<= 1;
+
+    if (line < 0 || line > C_MaxLines)
+        return;
+
+    const uint8_t addr = 0x3C;
+
+    for (int pageOffset = 0; pageOffset < C_LinesPerChar; pageOffset++)
+    {
+        int page = _flipped ? (C_MaxLines - (line + pageOffset)) : (line + pageOffset);
+
+        // ---- Set page + column once ----
+        Wire.beginTransmission(addr);
+        Wire.write(0x00);
+        Wire.write(0x00);
+        Wire.write(0x10);
+        Wire.write(0xB0 + page);
+        Wire.endTransmission();
+
+        int bytesSent = 0;
+        bool readFlag = true;
+        char ch;
+
+        Wire.beginTransmission(addr);
+        Wire.write(0x40);  // Data mode
+        Wire.write(0x00);  // Offset one column
+
+        for (int c = 0; c < C_MaxCharPerRow; c++)
+        {
+            if (readFlag) {
+              ch = fromProgmem ? pgm_read_byte(&text[c]) : text[c];
+              if (ch == '\0'){
+                ch = ' ';
+                readFlag = false; 
+              }
+            }
+
+            // Adjust the char index for invalid values assuming 7x16 font
+            uint8_t charIndex;
+            #ifdef FONT_6X6
+              // Make sure extended ASCII wasn't sent
+              charIndex = (ch > 127) ? ' ' : ch ;
+            #else
+              // Handle undefined characters in the FONT map
+              charIndex = (ch == ' ' || ch < 41 || ch > 122) ? 0 : ch - 41;
+            #endif
+
+            for (int i = 0; i < C_ColLen; i++)
+            {
+                uint8_t pixel;
+                #ifdef FONT_6X6
+                  pixel = pgm_read_byte(&font[charIndex][i]);
+                #else
+                  if (i == 0) {
+                    // Save memory by writing a blank column first rather than storing into PROM
+                    pixel = 0x00;
+                  }
+                  else {
+                    pixel = pgm_read_byte(&font_7x16[charIndex][i - 1 + pageOffset * (C_ColLen - 1)]);
+                  }
+                #endif
+
+                if (_flipped)
+                  pixel = reverse(pixel);
+
+                Wire.write(pixel);
+                bytesSent++;
+
+                // Flush before hitting 32-byte Wire buffer
+                if (bytesSent >= 30)
+                {
+                    Wire.endTransmission();
+                    Wire.beginTransmission(addr);
+                    Wire.write(0x40);
+                    bytesSent = 0;
+                }
+            }
+        }
+
+        Wire.endTransmission();
     }
 }
 
