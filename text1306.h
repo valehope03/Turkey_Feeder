@@ -33,7 +33,8 @@ class TextDisplay {
         void writeChar(int line, char c, int pos);
         void writeLineStream(int line, const char* text);
         void writeLineStream(int line, const __FlashStringHelper* ifsh);
-        //void writeCol(int line, int col, char* buffer);
+        void writeGfxStream(int line, const char* text, int startCol, int endCol, bool invert);
+        void writeGfxStream(int line, const __FlashStringHelper* ifsh, int startCol, int endCol, bool invert);
         void clearLine(int line);
         void colClear(int line, int col);
         void clearAll();
@@ -41,7 +42,9 @@ class TextDisplay {
         unsigned char reverse(unsigned char);
     private:
         void _writeChar(int, int, char);
+        void _writeCore(int line, const char * buffer, int pos, bool fromProgmem);
         void _streamLineCore(int line, const char* text, bool fromProgmem);
+        void _streamGfxCore(int line, const char* text, int startCol, int endCol, bool fromProgmem, bool invert);
         bool _flipped;
 };
 
