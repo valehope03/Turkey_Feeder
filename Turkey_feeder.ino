@@ -59,7 +59,7 @@ const byte C_EepromTempSrcAddr = 40;  // EEPROM address where the temperature so
 const byte rowPins[ROWS] = {9, 8, 7, 6}; //connect to the row pinouts of the keypad
 const byte colPins[COLS] = {5, 4, 3, 2}; //connect to the column pinouts of the keypad
 
-long rotations = 0;  // Store in 1/10th rotation per bit
+long rotations = 600;  // Store in 1/10th rotation per bit
 
 Keypad keypad = Keypad( makeKeymap(keys), rowPins, colPins, ROWS, COLS );
 RTClib rtcRead; //(A4, A5);
@@ -92,7 +92,7 @@ int temperatureLast = 0;
 bool htrStatus = false;
 bool htrStatusLast = false;
 bool EHeater = false;
-int heaterSetpoint = 0;
+int heaterSetpoint = 320;
 char writeLine[19];     // Size of display plus null terminating character
 
 // Exponential filtering for temperature
@@ -154,18 +154,34 @@ const char rotConst[] PROGMEM = "Rotations: ";
   setupStepperTimer();
   setStepperSpeed(C_STEPS_PER_SEC);  // 600 steps/sec
 
-  // Read EEPROM statics
+  // Read feed rotations from EEPROM
   Serial.println(F("Get default turns from EEPROM"));
   EEPROM.get(C_EepromRotationsAddr,rotations);
   Serial.print(F("EEPROM turns was: "));
   Serial.println(rotations);
+  if (rotations == 0xFFFFFFFF) {
+    rotations = 600; // Default to 60 rotations (600 in 1/10th) if EEPROM is blank
+    Serial.println(F("EEPROM blank, set turns to default of 60"));
+  }
+
+  // Get feed times from EEPROM
   Serial.println(F("Get feed time from EEPROM"));  
   readStringFromEEPROM(C_EepromFeed1Addr, feed1, sizeof(feed1));
-  readStringFromEEPROM(C_EepromFeed2Addr, feed2, sizeof(feed2));
   Serial.print(F("Feed1 was: "));
   Serial.println(feed1);
+  if (feed1[0] == 0xFF) {
+    memcpy_P(feed1, F("08:00:00"), 8); 
+    feed[8] = '\0';
+    Serial.println(F("EEPROM blank, set feed1 to default of 08:00:00"));
+  }
+  readStringFromEEPROM(C_EepromFeed2Addr, feed2, sizeof(feed2));
   Serial.print(F("Feed2 was: "));
   Serial.println(feed2);
+  if (feed1[0] == 0xFF) {
+    memcpy_P(feed2, F("18:00:00"), 8); 
+    feed2[8] = '\0';
+    Serial.println(F("EEPROM blank, set feed2 to default of 18:00:00"));
+  }
 
   // Setup Heater IO
   pinMode(htrPin, OUTPUT);
@@ -177,15 +193,19 @@ const char rotConst[] PROGMEM = "Rotations: ";
   Serial.print(F("Temperature source set is: "));
   Serial.println(useRTCTemp);
 
-  // Primen the filter source for the TMP36
+  // Prime the filter source for the TMP36
   filteredTemp = getTemp();
 
   // Get Heater setpoint from EEPROM
   EEPROM.get(C_EepromHTRSetAddr, heaterSetpoint);
   Serial.print(F("Heater setpoint is: "));
   Serial.println(heaterSetpoint);
+  if (heaterSetpoint == 0xFFFF) {
+    heaterSetpoint = 320; // Default to 320 (32.0F) if EEPROM is blank
+    Serial.println(F("EEPROM blank, set heater setpoint to default of 32.0F"));
+  }
 
-  // Use 1.1V internal reference
+  // Use 1.1V internal reference to improve TMP36 accuracy
   analogReference(INTERNAL);
 
   // Enable the watchdog timer with a 2 second timeout to reset the system in case of a lockup
@@ -241,10 +261,7 @@ void loop() {
     if (debug && setDebug == 0) {
       Serial.println(temperature);
     }
-    // Handle a fresh EEPROM
-    if (heaterSetpoint == -32768) {
-      heaterSetpoint = 320;
-    }
+
     // Turn on the heater if we are 5 degrees under the setpoint
     if (EHeater == false) {
       if (temperature < (heaterSetpoint - 50)){
