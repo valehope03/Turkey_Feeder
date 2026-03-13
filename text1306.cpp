@@ -22,10 +22,10 @@ void TextDisplay::init(int i2cSpeed){
     }
     Wire.beginTransmission(0x3C);
     Wire.write(0x00);
-    Wire.write(0xAF);
-    Wire.write(0x20);
-    Wire.write(0x02);
-    Wire.write(0xA0); //Segment remap disabled
+    Wire.write(0xAF); // Set Display ON
+    Wire.write(0x20); // Set Horizontal Addressing
+    Wire.write(0x02); // Horizontal Addressing type = PAGE
+    Wire.write(0xA0); // Segment remap disabled
     _flipped = false;
     Wire.endTransmission();
 }
@@ -44,39 +44,62 @@ void TextDisplay::inverted(bool invert){
     }
 }
 
-void TextDisplay::write(int line, char * buffer){
+/*******************************************************************************
+| write
+|
+| Supports writing a string from either RAM or PROGMEM to a specific line and 
+| position on the display. Each char is written using the _writeChar function, 
+| which handles the actual I2C with a high overhead penalty.
+*******************************************************************************/
+void TextDisplay::write(int line, const char* text)
+{
+    _writeCore(line, text, 0, false);
+}
+
+void TextDisplay::write(int line, const __FlashStringHelper* ifsh)
+{
+    _writeCore(line, (const char*)ifsh, 0, true);
+}
+
+void TextDisplay::write(int line, const char* text, int pos)
+{
+    _writeCore(line, text, pos, false);
+}
+
+void TextDisplay::write(int line, const __FlashStringHelper* ifsh, int pos)
+{
+    _writeCore(line, (const char*)ifsh, pos, true);
+}
+
+void TextDisplay::_writeCore(int line, const char * text, int pos, bool fromProgmem)
+{
   if (C_LinesPerChar == 2){
     line = line << 1;
   }
   if(line < 0 || line > C_MaxLines){
     return;
   }
-  char size = strlen(buffer);
-  for(int i = 0; i < C_MaxCharPerRow; i++){//i < size || i < C_MaxCharPerRow; i++){
-    if (i < size) {
-    _writeChar(line, i, buffer[i]);
-    }
-    else {
-      _writeChar(line, i, ' ');
-    }
-  }
-  
-  /*if ((C_MaxCharPerRow * C_ColLen) < C_DisplayColWidth){
-    byte buffer[C_LinesPerChar];
-    for (byte i=0; i<=C_LinesPerChar; i++){
-      buffer[i] = 0x00;
-    }
-    for (int i = (C_MaxCharPerRow * C_ColLen) + 1; i < (C_DisplayColWidth - (C_MaxCharPerRow * C_ColLen)); i++){
-      writeCol(line, i, buffer[C_LinesPerChar]);
-    }
-  }*/
 
-  // Fill the rest of the display line if we didn't with the characters
-  if ((C_MaxCharPerRow * C_ColLen) < C_DisplayColWidth){
-    for (byte i = (C_MaxCharPerRow * C_ColLen);i<C_DisplayColWidth;i++) {
-      colClear(line, i);
+  char ch ;
+
+  for(int i = 0; i < C_MaxCharPerRow - pos; i++){
+    ch = fromProgmem ? pgm_read_byte(&text[i]) : text[i];
+    if (ch == '\0') {
+      break;
     }
+    _writeChar(line, pos + i, ch);
   }
+}
+
+// Now handle single char writes
+void TextDisplay::writeChar(int line, char c, int pos){
+  if (C_LinesPerChar == 2){
+    line = line << 1;
+  }
+  if(line < 0 || line > C_MaxLines){
+    return;
+  }
+  _writeChar(line, pos, c);
 }
 
 void TextDisplay::clearLine(int line){
@@ -106,6 +129,10 @@ void TextDisplay::clearLine(int line){
       for(int col = 0; col < 16; col++){
         Wire.write(0x00);
       }
+      if (outer == 7) {
+        Wire.write(0x00);
+        Wire.write(0x00);
+      }
       Wire.endTransmission();
     }
   }
@@ -117,6 +144,9 @@ void TextDisplay::clearAll(){
   }
 }
 
+/*******************************************************************************
+| _writeChar
+*******************************************************************************/
 void TextDisplay::_writeChar(int line, int col, char buffer){
     char fontBuffer[C_ColLen];
     byte charIndex;
@@ -125,7 +155,15 @@ void TextDisplay::_writeChar(int line, int col, char buffer){
     int colIndex = col;
 
     for(int j=0;j<C_LinesPerChar;j++){
-      if (C_LinesPerChar == 2){
+      #ifdef FONT_6X6
+        // Make sure extended ASCII wasn't sent
+        if (buffer > 127){
+          charIndex = ' ';
+        }
+        else{
+          charIndex = buffer;
+        }
+      #else
         // Spaces are in memory addr 0
         if (buffer == ' ' ){
           charIndex = 0;
@@ -142,34 +180,22 @@ void TextDisplay::_writeChar(int line, int col, char buffer){
         else{
           charIndex = buffer - C_font7x16Offset;
         }
-      }
-      else{
-        // Make sure extended ASCII wasn't sent
-        if (buffer > 127){
-          charIndex = ' ';
-        }
-        else{
-          charIndex = buffer;
-        }
-      }
+      #endif
       
       for(int i = 0; i < C_ColLen; i++){
-          if (C_LinesPerChar == 2){
-            fontBuffer[i] = pgm_read_byte( &font_7x16[charIndex][i + (j * (C_ColLen - 1))]);
-          }
-          else{
+          #ifdef FONT_6X6
             fontBuffer[i] = pgm_read_byte( &font[charIndex][i]);
-          }
+          #else
+            fontBuffer[i] = pgm_read_byte( &font_7x16[charIndex][i + (j * (C_ColLen - 1))]);
+          #endif
           if(_flipped){
             fontBuffer[i] = reverse(fontBuffer[i]);
-          } else {
-            fontBuffer[i] = fontBuffer[i];
           }
       }
 
       col = colIndex * C_ColLen;
       /* Add one pixel to account for misalignment. */
-      //col++;
+      col++;
       char columnLowerNibble = col & 0x0F;
       char columnHigherNibble = ((col & 0xF0) >> 4) + 0x10;
       if(_flipped){
@@ -181,14 +207,12 @@ void TextDisplay::_writeChar(int line, int col, char buffer){
       int page = lineIndex + 0xB0;
 
       Wire.beginTransmission(0x3C);
-      Wire.write(0x00);
+      Wire.write(0x00);               // Command Mode
       Wire.write(columnLowerNibble);
       Wire.write(columnHigherNibble);
       Wire.write(page);
-      Wire.endTransmission();
-
-      Wire.beginTransmission(0x3C);
-      Wire.write(0x40);
+      Wire.write(0x40);               // Data Mode
+      // Save memory by writing a blank column first rather than storing into PROM
       if (C_LinesPerChar == 2 ){
         Wire.write(0x00);
       }
@@ -199,33 +223,173 @@ void TextDisplay::_writeChar(int line, int col, char buffer){
     }
 }
 
-/*void TextDisplay::writeCol(int line, int col, char* buffer){
-    int lineIndex = line;
+// From ChatGPT conversation
+/*******************************************************************************
+| writeLineStream
+*******************************************************************************/
+void TextDisplay::writeLineStream(int line, const char* text)
+{
+    _streamLineCore(line, text, false);
+}
 
-    for(int j=0;j<C_LinesPerChar;j++){
-      char columnLowerNibble = col & 0x0F;
-      char columnHigherNibble = ((col & 0xF0) >> 4) + 0x10;
-      if(_flipped){
-        lineIndex = C_MaxLines - (line + j);
-      }
-      else {
-        lineIndex = line + j;
-      }
-      int page = lineIndex + 0xB0;
+void TextDisplay::writeLineStream(int line, const __FlashStringHelper* ifsh)
+{
+    _streamLineCore(line, (const char*)ifsh, true);
+}
 
-      Wire.beginTransmission(0x3C);
-      Wire.write(0x00);
-      Wire.write(columnLowerNibble);
-      Wire.write(columnHigherNibble);
-      Wire.write(page);
-      Wire.endTransmission();
+void TextDisplay::_streamLineCore(int line, const char* text, bool fromProgmem)
+{
+    if (C_LinesPerChar == 2)
+        line <<= 1;
 
-      Wire.beginTransmission(0x3C);
-      Wire.write(0x40);
-      Wire.write(buffer[j]);
-      Wire.endTransmission();
+    if (line < 0 || line > C_MaxLines)
+        return;
+
+    const uint8_t addr = 0x3C;
+
+    for (int pageOffset = 0; pageOffset < C_LinesPerChar; pageOffset++)
+    {
+        int page = _flipped ? (C_MaxLines - (line + pageOffset)) : (line + pageOffset);
+
+        // ---- Set page + column once ----
+        Wire.beginTransmission(addr);
+        Wire.write(0x00);
+        Wire.write(0x00);
+        Wire.write(0x10);
+        Wire.write(0xB0 + page);
+        Wire.endTransmission();
+
+        int bytesSent = 0;
+        bool readFlag = true;
+        char ch;
+
+        Wire.beginTransmission(addr);
+        Wire.write(0x40);  // Data mode
+        Wire.write(0x00);  // Offset one column
+
+        for (int c = 0; c < C_MaxCharPerRow; c++)
+        {
+            if (readFlag) {
+              ch = fromProgmem ? pgm_read_byte(&text[c]) : text[c];
+              if (ch == '\0'){
+                ch = ' ';
+                readFlag = false; 
+              }
+            }
+
+            // Adjust the char index for invalid values assuming 7x16 font
+            uint8_t charIndex;
+            #ifdef FONT_6X6
+              // Make sure extended ASCII wasn't sent
+              charIndex = (ch > 127) ? ' ' : ch ;
+            #else
+              // Handle undefined characters in the FONT map
+              charIndex = (ch == ' ' || ch < 41 || ch > 122) ? 0 : ch - 41;
+            #endif
+
+            for (int i = 0; i < C_ColLen; i++)
+            {
+                uint8_t pixel;
+                #ifdef FONT_6X6
+                  pixel = pgm_read_byte(&font[charIndex][i]);
+                #else
+                  if (i == 0) {
+                    // Save memory by writing a blank column first rather than storing into PROM
+                    pixel = 0x00;
+                  }
+                  else {
+                    pixel = pgm_read_byte(&font_7x16[charIndex][i - 1 + pageOffset * (C_ColLen - 1)]);
+                  }
+                #endif
+
+                if (_flipped)
+                  pixel = reverse(pixel);
+
+                Wire.write(pixel);
+                bytesSent++;
+
+                // Flush before hitting 32-byte Wire buffer
+                if (bytesSent >= 30)
+                {
+                    Wire.endTransmission();
+                    Wire.beginTransmission(addr);
+                    Wire.write(0x40);
+                    bytesSent = 0;
+                }
+            }
+        }
+        // Clear the end of the row
+        if ((C_MaxCharPerRow * C_ColLen) < C_DisplayColWidth) {
+          for (int i = 0; i <= C_DisplayColWidth - (C_MaxCharPerRow * C_ColLen); i++) 
+          {
+            Wire.write(0x00);
+          }
+        }
+        Wire.endTransmission();
     }
-}*/
+}
+
+/*******************************************************************************
+| writeLineGfxStream
+*******************************************************************************/
+void TextDisplay::writeGfxStream(int line, const char* gfxArray, int startCol, int endCol, bool invert)
+{
+    _streamGfxCore(line, gfxArray, startCol, endCol, false, invert);
+}
+
+void TextDisplay::writeGfxStream(int line, const __FlashStringHelper* ifsh, int startCol, int endCol, bool invert)
+{
+    _streamGfxCore(line, (const char*)ifsh, startCol, endCol, true, invert);
+}
+
+void TextDisplay::_streamGfxCore(int line, const char* gfxArray, int startCol, int endCol, bool fromProgmem, bool invert)
+{
+    if (line < 0 || line > C_MaxLines)
+        return;
+
+    const uint8_t addr = 0x3C;
+
+    int page = _flipped ? (C_MaxLines - line) : (line);
+
+    // ---- Set page + column once ----
+    Wire.beginTransmission(addr);
+    Wire.write(0x00);
+    Wire.write(startCol & 0x0F);
+    Wire.write(((startCol & 0xF0) >> 4) + 0x10);
+    Wire.write(0xB0 + page);
+    Wire.endTransmission();
+
+    int bytesSent = 0;
+    char ch;
+
+    Wire.beginTransmission(addr);
+    Wire.write(0x40);  // Data mode
+    Wire.write(0x00);  // Offset one column
+
+    for (int c = 0; c <= (endCol - startCol); c++)
+    {
+        ch = fromProgmem ? pgm_read_byte(&gfxArray[c]) : gfxArray[c];
+
+        if (invert)
+            ch = ~ch;
+
+        if (_flipped)
+          ch = reverse(ch);
+
+        Wire.write(ch);
+        bytesSent++;
+
+        // Flush before hitting 32-byte Wire buffer
+        if (bytesSent >= 30)
+        {
+            Wire.endTransmission();
+            Wire.beginTransmission(addr);
+            Wire.write(0x40);
+            bytesSent = 0;
+        }
+    }
+    Wire.endTransmission();
+}
 
 void TextDisplay::colClear(int line, int col){
     int lineIndex = line;
@@ -246,9 +410,6 @@ void TextDisplay::colClear(int line, int col){
       Wire.write(columnLowerNibble);
       Wire.write(columnHigherNibble);
       Wire.write(page);
-      Wire.endTransmission();
-
-      Wire.beginTransmission(0x3C);
       Wire.write(0x40);
       Wire.write(0x00);
       Wire.endTransmission();

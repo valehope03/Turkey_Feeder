@@ -3,30 +3,39 @@
 #include <DS3231.h>
 #include <Wire.h>
 #include <Keypad.h>
-#include "BasicStepperDriver.h"
 #include <string.h>
-#include <math.h>
 #include "text1306.h"
 #include <Temperature_LM75_Derived.h>
+#include <avr/wdt.h>
+#include "turkey_image_64x48.h"
 
 // Motor steps per revolution. Most steppers are 200 steps or 1.8 degrees/step
 // Set to 3X, motor steps is 200 but the gear ratio is 20teeth on the motor
 //   and 60teeth on the Gear.
-#define MOTOR_STEPS 200*3
-#define RPM 60
+const long C_MOTOR_STEPS = 200;
+const long C_GEAR_RATIO = 3;
+const long C_RPM = 60;
 
 // Since microstepping is set externally, make sure this matches the selected mode
 // If it doesn't, the motor will move at a different RPM than chosen
 // 1=full step, 2=half step etc.
-#define MICROSTEPS 1
+const long C_MICROSTEPS = 1;
+const long C_STEPS_PER_ROT = C_MOTOR_STEPS * C_GEAR_RATIO * C_MICROSTEPS;
+const long C_STEPS_PER_SEC = C_STEPS_PER_ROT * C_RPM / 60;
 
 const byte ROWS = 4;
 const byte COLS = 4;
 
 // All the wires needed for full stepper functionality
-const byte stepPin = 10;
+const byte stepPin = 10;  // MUST be OC1B
 const byte dirPin = 11;
 const byte sleepPin = 12;
+#define STEP_PORT     portOutputRegister(digitalPinToPort(stepPin))
+#define STEP_BITMASK  digitalPinToBitMask(stepPin)
+#define DIR_PORT      portOutputRegister(digitalPinToPort(dirPin))
+#define DIR_BITMASK   digitalPinToBitMask(dirPin)
+#define SLEEP_PORT    portOutputRegister(digitalPinToPort(sleepPin))
+#define SLEEP_BITMASK digitalPinToBitMask(sleepPin)
 const byte htrPin = 13;
 const int analogPin = A3;
 
@@ -50,7 +59,7 @@ const byte C_EepromTempSrcAddr = 40;  // EEPROM address where the temperature so
 const byte rowPins[ROWS] = {9, 8, 7, 6}; //connect to the row pinouts of the keypad
 const byte colPins[COLS] = {5, 4, 3, 2}; //connect to the column pinouts of the keypad
 
-float rotations = 0.0;
+long rotations = 600;  // Store in 1/10th rotation per bit
 
 Keypad keypad = Keypad( makeKeymap(keys), rowPins, colPins, ROWS, COLS );
 RTClib rtcRead; //(A4, A5);
@@ -59,14 +68,18 @@ DS3231 rtcSet;
 //Use the TMP100 onboard sensor
 TI_TMP100 tmp100;
 
-// 2-wire basic config, microstepping is hardwired on the driver
-BasicStepperDriver stepper(MOTOR_STEPS, dirPin, stepPin, sleepPin);
+volatile long stepsRemaining = 0;
+volatile bool stepperRunning = false;
 
 TextDisplay OLED;
 
 // Program values
-String feed1, feed2;
-String sDate;
+char key[9] = {0x20};
+char charTemp[5];
+char timeNow[9];
+char timeLast[9];
+char feed1[9], feed2[9];
+char dateNow[9];
 bool debug = false;
 byte dButtonRegister = 0;
 byte useRTCTemp = 0;
@@ -74,60 +87,135 @@ byte htrControlButton = 0;
 byte loopCount = 0;
 byte setDebug = 0;
 bool dateFlag = false;
-float temperature = 99.0;
+int temperature = 990;  // Store in 1/10th degrees per bit
+int temperatureLast = 0;
 bool htrStatus = false;
+bool htrStatusLast = false;
 bool EHeater = false;
-byte heaterSetpoint = 0;
-int tempAvgRaw[32] = {0,0,0,0,0,0,0,0,
-                      0,0,0,0,0,0,0,0,
-                      0,0,0,0,0,0,0,0,
-                      0,0,0,0,0,0,0,0,};
+int heaterSetpoint = 320;
+char writeLine[19];     // Size of display plus null terminating character
+
+// Exponential filtering for temperature
+#define TEMP_FILTER_SHIFT 5
+long filteredTemp;
+
 bool reprintDisplay = true; // Make sure it prints the first time
+
+// DISPLAY TEXT CONSTANTS IN PROM
+const char C_Row2Text[] PROGMEM = "TEMP:";
+const char C_Row2TextHtr[] PROGMEM = " HTR:";
+const char C_Row3Text[] PROGMEM = "FEED1:" ;
+const char C_Row4Text[] PROGMEM = "FEED2:" ;
+const char front[] PROGMEM = "Enter FEED";
+const char back[] PROGMEM = ": HH:MM";
+const char dateAsk[] PROGMEM = "Enter MM/DD/YY    ";
+const char timeAsk[] PROGMEM = "Enter HH:MM:SS";
+const char errorRow1[] PROGMEM = "Error,0-9,* only   ";
+const char errorRow2[] PROGMEM = "Try again...       ";
+const char rotConst[] PROGMEM = "Rotations: ";
 
 /*****************************************************************************/
 // INITIALIZE HARDWARE
 /*****************************************************************************/
  void setup() {
+  MCUSR = 0;
+  wdt_disable();
+
   Serial.begin(115200); 
-  Serial.print(F("Start Display \n"));
+  Serial.println(F("Start Display"));
   Wire.begin(); // Start I2C Interface
+
+  // Configure Display
   OLED.init(0); 
   OLED.clearAll();
   OLED.inverted(false);
   OLED.flipDisplay(false);
-  OLED.write(0, "Turkey Feeder V2  ");
-  delay(1000);
-  Serial.print(F("Setup RTC to report 24h time \n"));
+  OLED.writeLineStream(0, F(" Turkey Feeder V3"));
+  unsigned long startTime = millis() + 5000;
+
+  // Write the Turkey!
+  int startCol = (C_DisplayColWidth - TURKEY_IMAGE_WIDTH) >> 1;
+  int rowOffset = 2;
+  for(int i = rowOffset; i < (TURKEY_IMAGE_HEIGHT >> 3) + rowOffset; i++){
+    OLED.writeGfxStream(i, (const __FlashStringHelper*)turkey_image[i - rowOffset], startCol, startCol + TURKEY_IMAGE_WIDTH - 1, true);
+  }
+
+  // Setup RTC
+  Serial.println(F("Setup RTC to report 24h time"));
   rtcSet.setClockMode(false);  // set to 24h
+
+  // Setup Motor
   Serial.println(F("Setup Motor pins..."));
-  stepper.begin(RPM, MICROSTEPS);
-  stepper.setEnableActiveState(LOW);
+  pinMode(stepPin, OUTPUT);
+  pinMode(dirPin, OUTPUT);
+  pinMode(sleepPin, OUTPUT);
+  digitalWrite(stepPin, LOW);
+  digitalWrite(sleepPin, LOW);
+  setupStepperTimer();
+  setStepperSpeed(C_STEPS_PER_SEC);  // 600 steps/sec
+
+  // Read feed rotations from EEPROM
   Serial.println(F("Get default turns from EEPROM"));
   EEPROM.get(C_EepromRotationsAddr,rotations);
   Serial.print(F("EEPROM turns was: "));
-  Serial.println(rotations, DEC);
+  Serial.println(rotations);
+  if (rotations == 0xFFFFFFFF) {
+    rotations = 600; // Default to 60 rotations (600 in 1/10th) if EEPROM is blank
+    Serial.println(F("EEPROM blank, set turns to default of 60"));
+  }
+
+  // Get feed times from EEPROM
   Serial.println(F("Get feed time from EEPROM"));  
-  feed1 = readStringFromEEPROM(C_EepromFeed1Addr);
-  feed2 = readStringFromEEPROM(C_EepromFeed2Addr);
+  readStringFromEEPROM(C_EepromFeed1Addr, feed1, sizeof(feed1));
   Serial.print(F("Feed1 was: "));
   Serial.println(feed1);
+  if (feed1[0] == 0xFF) {
+    memcpy_P(feed1, F("08:00:00"), 8); 
+    feed[8] = '\0';
+    Serial.println(F("EEPROM blank, set feed1 to default of 08:00:00"));
+  }
+  readStringFromEEPROM(C_EepromFeed2Addr, feed2, sizeof(feed2));
   Serial.print(F("Feed2 was: "));
   Serial.println(feed2);
+  if (feed1[0] == 0xFF) {
+    memcpy_P(feed2, F("18:00:00"), 8); 
+    feed2[8] = '\0';
+    Serial.println(F("EEPROM blank, set feed2 to default of 18:00:00"));
+  }
 
   // Setup Heater IO
   pinMode(htrPin, OUTPUT);
   digitalWrite(htrPin, LOW);
-  Serial.println("Heater pin 13 set to off");
+  Serial.println(F("Heater pin 13 set to off"));
 
   // Get Temp source from EEPROM
   EEPROM.get(C_EepromTempSrcAddr, useRTCTemp);
   Serial.print(F("Temperature source set is: "));
   Serial.println(useRTCTemp);
 
+  // Prime the filter source for the TMP36
+  filteredTemp = getTemp();
+
   // Get Heater setpoint from EEPROM
   EEPROM.get(C_EepromHTRSetAddr, heaterSetpoint);
   Serial.print(F("Heater setpoint is: "));
   Serial.println(heaterSetpoint);
+  if (heaterSetpoint == 0xFFFF) {
+    heaterSetpoint = 320; // Default to 320 (32.0F) if EEPROM is blank
+    Serial.println(F("EEPROM blank, set heater setpoint to default of 32.0F"));
+  }
+
+  // Use 1.1V internal reference to improve TMP36 accuracy
+  analogReference(INTERNAL);
+
+  // Enable the watchdog timer with a 2 second timeout to reset the system in case of a lockup
+  wdt_enable(WDTO_2S);
+
+  // Wait a bit for the Turkey glory to be appreciated before moving on
+  while(startTime > millis()) {  
+    wdt_reset();
+    delay(100);
+  }
 
   Serial.println(F("Turkey Feeder setup complete."));
 }
@@ -136,1051 +224,1078 @@ bool reprintDisplay = true; // Make sure it prints the first time
 // MAIN LOOP
 /*****************************************************************************/
 void loop() {
-  String nownow;
-  char key[20] = {0x20};
-  char charLine[18] = "";
-  char charTemp[2] = "";
-  String sTime;
   byte j = 0;
   char button = '*';
-  bool useMinus = false;
 
-  const String C_Row2Text = "TEMP: " ;
-  const String C_Row3Text = "FEED1: " ;
-  const String C_Row4Text = "FEED2: " ;
-  const String C_Row5TextRot = "ROT:      " ;
-  const String C_Row2TextHtr = "HTR: " ;
+  wdt_reset();
 
-  sTime = getTimeStr();
-  if (!dateFlag || sTime.compareTo("00:00:01") == 0){
-    sDate = getDateStr();
-    dateFlag = true;
-  }
-  switch (useRTCTemp) {
-    case 0:
-      byte tempLen = sizeof(tempAvgRaw)/sizeof(int);
-      tempAvgRaw[loopCount] = getTemp();       
-      if (loopCount < tempLen - 1) { 
-        loopCount++;
-      }
-      else if (loopCount == tempLen - 1) {
-        loopCount = 0;
-      }
-      int tempAvg = 0;
-      for (byte i=0; i<tempLen;i++) {
-        tempAvg = tempAvg + tempAvgRaw[i];
-      }
-      temperature = tempAvg / tempLen;
-      if (debug && setDebug == 0) {
-        Serial.print(F("Src 0, temp is: "));
-      }
-      break;
-    case 1:
-      temperature = rtcSet.getTemperature();
-      //temperature = tmp100.readTemperatureC();
-      temperature = temperature * (9.0 / 5.0) + 32.0;
-      useMinus = true;
-      if (debug && setDebug == 0) {
-        Serial.print(F("Src 1, temp is: "));
-      }
-      break;
-    case 2:
-      temperature = tmp100.readTemperatureF();
-      if (debug && setDebug == 0) {
-        Serial.print(F("Src 2, temp is: "));
-      }
-      break;
-    default:
-      byte tempLen2 = sizeof(tempAvgRaw)/sizeof(int);
-      tempAvgRaw[loopCount] = getTemp();       
-      if (loopCount < tempLen2 - 1) { 
-        loopCount++;
-      }
-      else if (loopCount == tempLen2 - 1) {
-        loopCount = 0;
-      }
-      int tempAvg2 = 0;
-      for (byte i=0; i<tempLen2;i++) {
-        tempAvg2 = tempAvg2 + tempAvgRaw[i];
-      }
-      temperature = tempAvg2 / tempLen2;
-      if (debug && setDebug == 0) {
-        Serial.print(F("Default, temp is: "));
-      }
-      break;
-  }
-  if (debug && setDebug == 0) {
-    Serial.println(temperature);
-  }
-  /*if (debug && setDebug == 0) {
-    Serial.println("Debug mode active.");
-    Serial.println();
-    setDebug++;
-  }*/
-  if (heaterSetpoint > 127) {
-    heaterSetpoint = 0;
-  }
-  // Turn on the heater if we are 5 degrees under the setpoint
-  if (EHeater == false) {
-    if (temperature < heaterSetpoint - 5){
-      digitalWrite(htrPin, HIGH);
-      htrStatus = true;
+  if (!stepperRunning) {
+
+    getTimeStr(timeNow, sizeof(timeNow));
+    if (!dateFlag || (memcmp(timeNow, "00:00:01", 8) == 0)){
+      getDateStr(dateNow, sizeof(dateNow));
+      dateFlag = true;
     }
-     // Disable the heater if we are 5 degrees over the setpoint
-    if (temperature > heaterSetpoint + 5){
-      digitalWrite(htrPin, LOW);
-      htrStatus = false;
+    // Get temperature from various sources scaled to 1/10F per bit
+    switch (useRTCTemp) {
+      case 1: {
+        temperature = int(rtcSet.getTemperature() * 10);
+        temperature = temperature * 18 + 320;
+        if (debug && setDebug == 0) {
+          Serial.print(F("Src 1, temp is: "));
+        }
+        break;
+      }
+      case 2: {
+        temperature = int(tmp100.readTemperatureF() * 10);
+        if (debug && setDebug == 0) {
+          Serial.print(F("Src 2, temp is: "));
+        }
+        break;
+      }
+      default: {
+        updateTemperature();
+        break;
+      }
     }
-  }
-   sDate.remove(8,sDate.length()-8);
-   nownow += sDate;
-   nownow += " ";
-   nownow += sTime;
-   nownow += " ";
-   OLED.write(0, nownow.c_str());
-   nownow = C_Row2Text;
-   if (temperature >= 0){
-      nownow += "+";
-   }
-   else{
-    //Do nothing unless useRTCTemp = 1
-    if (useMinus == true) {
-      nownow += "-";
+    if (debug && setDebug == 0) {
+      Serial.println(temperature);
     }
-   }
-   nownow += String(temperature, 0);
-   nownow += "F ";
-   nownow += C_Row2TextHtr;
-   nownow += htrStatus ;
-   nownow += " "; // Will be one char short of a full display
-   OLED.write(1, nownow.c_str());
-   if (reprintDisplay) {
-    nownow = C_Row3Text;
-    nownow += feed1;
-    nownow += "   "; // Fill the display, 3 extra spaces
-    OLED.write(2, nownow.c_str());
-    nownow = C_Row4Text;
-    nownow += feed2;
-    nownow += "   "; // Fill the display, 3 extra spaces
-    OLED.write(3, nownow.c_str());
-    reprintDisplay = false;
-   }
-    
-   button = keypad.getKey();
-   /***************************************************************************/
-   // Set feed times
-   /***************************************************************************/
-   if ((button == 'A') || (button == 'B')){
-    reprintDisplay = true;
-    char index;    
-    if(button == 'A'){
-      index = '1';
-      Serial.println("1");
+
+    // Turn on the heater if we are 5 degrees under the setpoint
+    if (EHeater == false) {
+      if (temperature < (heaterSetpoint - 50)){
+        digitalWrite(htrPin, HIGH);
+        htrStatus = true;
+      }
+      // Disable the heater if we are 5 degrees over the setpoint
+      else if (temperature > (heaterSetpoint + 50)){
+        digitalWrite(htrPin, LOW);
+        htrStatus = false;
+      }
     }
     else {
-      index = '2';
+      htrStatus = true;
     }
-    OLED.clearAll();
-    const String front = "Enter FEED";
-    const String back = ": HH:MM";
-    byte val;
-    if (debug) {
-      Serial.print(button);
-      Serial.println();
+
+    // Write Line 0
+    if (memcmp(timeLast, timeNow, sizeof(timeLast)) != 0) {
+      resetWriteLine();
+      memcpy(writeLine, dateNow, sizeof(dateNow) - 1);      // Nix null char
+      memcpy(writeLine + 10, timeNow, sizeof(timeNow) - 1); // Nix null char
+      OLED.writeLineStream(0, writeLine);
+      memcpy(timeLast, timeNow, sizeof(timeNow));
     }
-    nownow = front;
-    nownow += index;
-    nownow += back;
-    OLED.write(0, nownow.c_str());
-    byte hrCheck = 0;
-    char feed[20] = {0x20};
-    for (byte j=1;j<6;j++) {
-      nownow = " ";
-      feed[j] = keypad.waitForKey();
-      val = keyToInt(feed[j]);
-      switch (j) {
-        case 1: 
-        if (val == 2) {
-          hrCheck = 1;
-          break;
-        }
-        else if (val > 2) {
-          OLED.clearAll();
-          OLED.write(0, "Invalid Time. Was: ");
-          OLED.write(1, feed);
-          delay(1000);
-          OLED.clearAll();
-          nownow = front;
-          nownow += index;
-          nownow += back;
-          OLED.write(0, nownow.c_str());  
-          for (byte mm=0;mm<=5;mm++) {
-            feed[mm] = 0x20;
-          }
-          j=0;
-          break;
-        }
-        else {
-          break;
-        }
-        case 2:
-        feed[j+1] = ':';
-        j++;
-        if (val > 3 && hrCheck == 1) {
-          OLED.clearAll();
-          OLED.write(0, "Invalid Time. Was: ");
-          OLED.write(1, feed);
-          delay(1000);
-          OLED.clearAll();
-          nownow = front;
-          nownow += index;
-          nownow += back;
-          OLED.write(0, nownow.c_str());            
-          for (byte mm=0;mm<=5;mm++) {
-            feed[mm] = 0x20;
-          }
-          j=0;
-          break;          
-        }
-        else {
-          break;
-        }
-        case 4:
-        if (val > 5) {
-          OLED.clearAll();
-          OLED.write(0, "Invalid Time. Was: ");
-          OLED.write(1, feed);
-          delay(1000);
-          OLED.clearAll();
-          nownow = front;
-          nownow += index;
-          nownow += back;
-          OLED.write(0, nownow.c_str());            
-          for (byte mm=0;mm<=5;mm++) {
-            feed[mm] = 0x20;
-          }
-          hrCheck = 0;
-          j=0;
-          break;          
-        }
-        else {
-          break;        
-        }
-        case 5:
-        if (val > 9) {
-          OLED.clearAll();
-          OLED.write(0, "Invalid Time. Was: ");
-          OLED.write(1, feed);
-          delay(1000);
-          OLED.clearAll();
-          nownow = front;
-          nownow += index;
-          nownow += back;
-          OLED.write(0, nownow.c_str());            
-          for (byte mm=0;mm<=8;mm++) {
-            feed[mm] = 0x20;
-          }
-          hrCheck = 0;
-          j=0;
-          break;          
-        }
-        else {
-          break;        
-        }
-      }
-      nownow = feed;
-      nownow += "              ";
-      OLED.write(1, nownow.c_str());
+
+    // Write Line 1
+    if (temperatureLast != temperature || htrStatus != htrStatusLast) {
+      resetWriteLine();
+      memcpy_P(writeLine, C_Row2Text, sizeof(C_Row2Text) - 1);      // Nix null char
+      formatTemp(charTemp, temperature, sizeof(charTemp));
+      memcpy(writeLine + 6, charTemp, sizeof(charTemp) - 1);
+      memcpy_P(writeLine + 10, PSTR("F "), 2);
+      memcpy_P(writeLine + 12, C_Row2TextHtr, sizeof(C_Row2TextHtr) - 1);
+      writeLine[17] = htrStatus ? '1' : '0';
+      OLED.writeLineStream(1, writeLine);
+      temperatureLast = temperature;
+      htrStatusLast = htrStatus;
     }
-    Serial.println(F("Time check passed"));
-    if(index == '1'){
-      feed[6] = ':';
-      feed[7] = '0';
-      feed[8] = '0';
-      feed1 = feed;
-      writeStringToEEPROM(C_EepromFeed1Addr, feed1);
+
+    // Refresh the lower 2 lines if needed
+    if (reprintDisplay) {
+      resetWriteLine();
+      memcpy_P(writeLine, C_Row3Text, sizeof(C_Row3Text) - 1);      // Nix null char
+      memcpy(writeLine + 7, feed1, sizeof(feed1) - 1); // Nix null char
+      OLED.writeLineStream(2, writeLine);
+
+      resetWriteLine();
+      memcpy_P(writeLine, C_Row4Text, sizeof(C_Row4Text) - 1);      // Nix null char
+      memcpy(writeLine + 7, feed2, sizeof(feed2) - 1); // Nix null char
+      OLED.writeLineStream(3, writeLine);
+
+      reprintDisplay = false;
     }
-    else if (index == '2') {
-      feed[6] = ':';
-      feed[7] = '0';
-      feed[8] = '0';
-      feed2 = feed;
-      writeStringToEEPROM(C_EepromFeed2Addr, feed2);
-    }
-    if (debug) {
-      if (index == '1') {Serial.println(feed1);}
-      else {Serial.println(feed2);}
-    }
-    delay(1000);
-    OLED.clearAll();
-   }
-   /***************************************************************************/
-   // Show time and Date
-   /***************************************************************************/
-   if(button == 'D'){
-    if (debug) {
-      Serial.println(F("D"));
-    }
-    reprintDisplay = true;
-    byte exit = 0;
-    while (exit == 0) {
-      loop:
-      OLED.clearAll();
-      nownow = "Debug Mode: ";
-      nownow += debug;
-      nownow += "      ";
-      OLED.write(0, nownow.c_str());      
-      OLED.write(2, "Use Cheatsheet     ");
-      ButtonArea:
-      char debugButton = keypad.getKey();
-      if (debugButton == 'D') {   
-        if (debug == false) {
-          Serial.println("Debug mode active");
-          debug = true;
-          goto loop;
-        }
-        else {
-          debug = false;
-          setDebug = 0;
-          Serial.println("Debug mode no longer active.");
-          Serial.println();
-          goto loop;
-        }
-      }
-      else if (debugButton == '1') {
-        exit = 1;
-      }
-      else if (debugButton == '2') {
-        switch (useRTCTemp) {
-          case 0: 
-          useRTCTemp = 1;
-          nownow = "Temp SRC: RTC      ";
-          EEPROM.write(C_EepromTempSrcAddr, useRTCTemp);
-          OLED.clearLine(1);
-          OLED.write(3, nownow.c_str());
-          delay(1000);
-          //OLED.clearLine(1);
-          OLED.clearLine(3);
-          goto ButtonArea;
-          case 1: 
-          useRTCTemp = 2;
-          nownow = "Temp SRC: TMP100   ";
-          EEPROM.write(C_EepromTempSrcAddr, useRTCTemp);
-          OLED.clearLine(1);
-          OLED.write(3, nownow.c_str());
-          delay(1000);
-          //OLED.clearLine(1);
-          OLED.clearLine(3);
-          goto ButtonArea;
-          case 2:
-          useRTCTemp = 0;
-          nownow = "Temp SRC: TMP36    ";
-          EEPROM.write(C_EepromTempSrcAddr, useRTCTemp);
-          OLED.clearLine(1);
-          OLED.write(3, nownow.c_str());
-          delay(1000);
-          //OLED.clearLine(1);
-          OLED.clearLine(3);
-          goto ButtonArea;
-          default:
-          useRTCTemp = 1;
-          nownow = "Temp SRC: RTC      ";
-          EEPROM.write(C_EepromTempSrcAddr, useRTCTemp);
-          OLED.clearLine(1);
-          OLED.write(3, nownow.c_str());
-          delay(1000);
-          //OLED.clearLine(1);
-          OLED.clearLine(3);
-          goto ButtonArea;
-        }
-      }
-      else if (debugButton == '3') {
-        switch (htrControlButton) {
-          case 0: 
-          EHeater = false; 
-          eHeaterStatus();
-          htrControlButton++;
-          delay(1000);
-          OLED.clearLine(1);
-          OLED.clearLine(3);
-          goto ButtonArea;
-          case 1:
-          EHeater = true;
-          digitalWrite(htrPin, HIGH);
-          htrStatus = true;
-          eHeaterStatus();
-          htrControlButton++;
-          delay(1000);
-          OLED.clearLine(1);
-          OLED.clearLine(3);
-          goto ButtonArea;          
-          case 2:
-          digitalWrite(htrPin, LOW);
-          htrStatus = false;
-          eHeaterStatus();
-          htrControlButton = 0;
-          delay(1000);
-          OLED.clearLine(1);
-          OLED.clearLine(3);
-          goto ButtonArea;
-        }
-      }
-      else if (debugButton == '4') {
-        Serial.println();
-        OLED.write(1, "Printed Space      ");
-        delay(1000);
-        OLED.clearLine(1);
-        OLED.clearLine(3);
-      }
-      else if (debugButton == '5') {
-        float rotCheck = 0.00;
-        EEPROM.get(C_EepromRotationsAddr, rotCheck);
-        nownow = "Rotations: ";
-        nownow += String(rotCheck, DEC);
-        OLED.write(1, nownow.c_str());
-        delay(1000);
-        OLED.clearLine(1);
-        OLED.clearLine(3);
-        goto ButtonArea;
-      }
-      else if (debugButton == '6') {
-        const String dateError1 = "Error,0-9 only    ";
-        const String dateError2 = "Try Again...      ";
-        byte heaterSetPoint = 0;
-        char htrSPChar[2] = {0x20};
-        for (byte mm=0;mm<=2;mm++) {
-          htrSPChar[mm] = 0x20;
-        }
-        byte val;
-        bool isNegative = false;
-        byte keyCnt = 2;
-        for (byte i=0;i<keyCnt;i++) {
-          OLED.write(1, "Enter HTR Setpoint.");
-          OLED.write(3, htrSPChar);
-          htrSPChar[i] = keypad.waitForKey();
-          val = keyToInt(htrSPChar[i]);
-          // Bad entry, tell the tail and let them try again
-          if (val > C_NotNum){
-            OLED.clearAll();
-            OLED.write(0, dateError1.c_str());
-            OLED.write(1, dateError2.c_str());
-            j=0;
-            for (byte mm=0; mm<=8; mm++){
-              key[mm] = 0x20;
-            }
-            delay(1000);
-          }
-          else {
-            switch (i) {
-              case 0: heaterSetPoint = val * 10; break;
-              case 1: heaterSetPoint = heaterSetPoint + val; break;
-            }
-          }
-        }
-        OLED.write(1, "Enter HTR Setpoint.");
-        OLED.write(3, htrSPChar);
-        delay(1000);
-        OLED.clearLine(1);
-        OLED.clearLine(3);
-        EEPROM.put(C_EepromHTRSetAddr, heaterSetPoint);
-        Serial.println("Saved htrSetPoint Value to EEPROM");
-        goto ButtonArea;
-      }
-      else if (debugButton == '7') {
-        byte setPoint = 0;
-        EEPROM.get(C_EepromHTRSetAddr, setPoint);
-        Serial.println(String(setPoint));
-        nownow = "HTR Set Point: ";
-        nownow += String(setPoint);
-        nownow += " ";
-        Serial.println(nownow);
-        OLED.write(1, nownow.c_str());
-        delay(1000);
-        OLED.clearLine(1);
-        OLED.clearLine(3);
-        goto ButtonArea;
+      
+    button = keypad.getKey();
+    /***************************************************************************/
+    // Set feed times
+    /***************************************************************************/
+    if ((button == 'A') || (button == 'B')){
+      reprintDisplay = true;
+      char index[2] = {'0', '\0'};    
+      if(button == 'A'){
+        index[0] = '1';
+        Serial.println("1");
       }
       else {
-        goto ButtonArea;
+        index[0] = '2';
       }
-    }
-   }
-   /***************************************************************************/
-   // Run Motor once
-   /***************************************************************************/
-   if(button == 'C'){  // 'C'
-    if (debug) {
-      Serial.println(F("C"));
-    }
-    reprintDisplay = true;
-    OLED.clearAll();
-    OLED.write(0, "Running Motor...   ");
-    stepper.enable();
-    stepper.rotate(360 * rotations);
-    stepper.disable();
-   } 
+      OLED.clearAll();
 
-   /***************************************************************************/
-   // Set the Time
-   /***************************************************************************/
-   if(button == '#'){
-    if (debug) {
-      Serial.print(F("#"));
-      Serial.println();
-    }
-    reprintDisplay = true;
-    const String dateError1 = "Error,0-9 only    ";
-    const String dateError2 = "Try Again...      ";
-    const String dateAsk = "Enter MM/DD/YY    ";
-    byte val, year, month, day;
-    byte monthCheck = 0, dayCheck = 0, hrCheck2 = 0;
-    OLED.clearAll();
-    for (j=1;j<9;j++){    
-      OLED.write(0, dateAsk.c_str());
-      key[j] = keypad.waitForKey();
-      val = keyToInt(key[j]);
-      // Bad entry, tell the tail and let them try again
-      if (val > C_NotNum){
-        OLED.clearAll();
-        OLED.write(0, dateError1.c_str());
-        OLED.write(1, dateError2.c_str());
-        j=0;
-        for (byte mm=0; mm<=8; mm++){
-          key[mm] = 0x20;
-        }
-        delay(1000);
+      byte val;
+      if (debug) {
+        Serial.print(button);
+        Serial.println();
       }
-      else{
-        switch (j){
-          case 1: 
-            month = val * 10;
-            if (val > 1) {
-              OLED.clearAll();
-              OLED.write(0, dateError1.c_str());
-              OLED.write(1, dateError2.c_str());
-              j=0;
-              for (byte mm=0; mm<=8; mm++){
-                key[mm] = 0x20;
-              }
-              delay(1000);
-              break;
-            }
-            else if (val == 1) {
-              monthCheck = 1;
-              break;
-            }
-            else {
-              Serial.println(monthCheck);
-              break;
-            }
-          case 2: // and 3
-            // Calculate the full month, put a colon on the LCD and double increment the count
-            month = month + val; 
-            key[3] = '/';            
-            j++;
-            if (val > 2 && monthCheck == 1) {
-              OLED.clearAll();
-              OLED.write(0, dateError1.c_str());
-              OLED.write(1, dateError2.c_str());
-              j=0;
-              for (byte mm=0; mm<=8; mm++){
-                key[mm] = 0x20;
-              }
-              delay(1000);
-              break;
-            }
-            else if (val == 0 && monthCheck == 0) {
-              OLED.clearAll();
-              OLED.write(0, dateError1.c_str());
-              OLED.write(1, dateError2.c_str());
-              j=0;
-              for (byte mm=0; mm<=8; mm++){
-                key[mm] = 0x20;
-              }
-              delay(1000);
-              break;
-            }
-            else {
-              break;
-            }
-          case 4: 
-            day = val * 10;
-            if (val > 3) {
-              OLED.clearAll();
-              OLED.write(0, dateError1.c_str());
-              OLED.write(1, dateError2.c_str());
-              j=0;
-              for (byte mm=0; mm<=8; mm++){
-                key[mm] = 0x20;
-              }
-              monthCheck = 0;
-              delay(1000);
-              break;
-            }
-            else if (val == 3) {
-              dayCheck = 1;
-              break;
-            }
-            else {
-              break;
-            }
-          case 5: // and 6
-            // Calculate the full day, put a colon on the LCD and double increment the count
-            day = day + val;  
-            key[6] = '/';
-            key[8] = 0x20;  
-            j++;
-            if (val > 1 && dayCheck == 1) {
-              OLED.clearAll();
-              OLED.write(0, dateError1.c_str());
-              OLED.write(1, dateError2.c_str());
-              j=0;
-              for (byte mm=0; mm<=8; mm++){
-                key[mm] = 0x20;
-              }
-              monthCheck = 0;
-              delay(1000);
-              break;
-            }
-            else {
-              break;
-            }
-          case 7:  
-            year = val * 10; break;
-            key[8] = 0x20;
-            break;
-          case 8:  
-            year = year + val; break;
-            break;
-          default: break;
-        }  
-        nownow = key;
-        nownow += "               ";
-        OLED.write(1, nownow.c_str()) ;
-        Serial.print("Month: ");
-        Serial.println(month);
-        Serial.print("Day: "); 
-        Serial.println(day);
-        Serial.print("Year: "); 
-        Serial.println(year);     
-      }
-    }
-    dayCheck = 0;
-    rtcSet.setDate(day);
-    rtcSet.setMonth(month);
-    rtcSet.setYear(year);
-    delay(500);
-    OLED.clearAll();
-    // Get and report the updated value
-    sDate = getDateStr();
-    nownow = "Date is: ";
-    nownow += sDate;
-    nownow += " ";
-    OLED.write(0, nownow.c_str());
-    delay(3000);
-
-
-    /************************** GET THE TIME NOW *****************************/
-    for (byte mm=0; mm <= 8; mm++){
-      key[mm] = 0x20;
-    }
-    OLED.clearAll();
-    const String timeAskRef = "Enter HH:MM:SS    ";
-    String timeAsk = timeAskRef;
-    delay(500);
-    for (j=1;j<9;j++){
-      timeAsk = timeAskRef;
-      OLED.write(0, timeAsk.c_str());
-      Serial.println(timeAsk.c_str());
-      key[j] = keypad.waitForKey();
-      val = keyToInt(key[j]);
-      // Bad entry, tell the tail and let them try again
-      if (val > C_NotNum){;
-        OLED.clearAll();
-        OLED.write(0, dateError1.c_str());
-        OLED.write(1, dateError2.c_str());
-        delay(3000);
-        j=0;
-        for (byte mm=0; mm <= 8; mm++){
-          key[mm] = 0x20;
-        }
-      }
-      else{
-        switch (j){
-          case 1: 
-            month = val * 10;
-            key[8] = 0x20;
-            if (val > 2) {
-              OLED.clearAll();
-              OLED.write(0, dateError1.c_str());
-              OLED.write(1, dateError2.c_str());
-              j=0;
-              for (byte mm=0; mm<=8; mm++){
-                key[mm] = 0x20;
-              }
-              delay(1000);
-              break;
-            }
-            else if (val == 2) {
-              hrCheck2 = 1;
-              break;
-            }
-            else {
-              break;
-            }
-          case 2: // and 3
-            // Calculate the full month, put a colon on the LCD and double increment the count
-            month = month + val; 
-            key[3] = ':';
-            j++;
-            if (val > 3 && hrCheck2 == 1) {
-              OLED.clearAll();
-              OLED.write(0, dateError1.c_str());
-              OLED.write(1, dateError2.c_str());
-              j=0;
-              for (byte mm=0; mm<=8; mm++){
-                key[mm] = 0x20;
-              }
-              delay(1000);
-              break;
-            }
-            else {
-              break;
-            }
-          case 4: 
-            day = val * 10;
-            if (val > 5) {
-              OLED.clearAll();
-              OLED.write(0, dateError1.c_str());
-              OLED.write(1, dateError2.c_str());
-              j=0;
-              for (byte mm=0; mm<=8; mm++){
-                key[mm] = 0x20;
-              }
-              hrCheck2 = 0;
-              delay(1000);
-              break;
-            }
-            else {
-              break;
-            }
-          case 5: // and 6
-            // Calculate the full month, put a colon on the LCD and double increment the count
-            day = day + val;  
-            key[6] = ':';
-            j++;
-            key[8] = 0x20;
-            break;
-          case 7:
-            year = val * 10;
-            if (val > 5) {
-              OLED.clearAll();
-              OLED.write(0, dateError1.c_str());
-              OLED.write(1, dateError2.c_str());
-              j=0;
-              for (byte mm=0; mm<=8; mm++){
-                key[mm] = 0x20;
-              }
-              hrCheck2 = 0;
-              delay(1000);
-              break;
-            }
-            else {
-              break;
-            }
-          case 8:
-            year = year + val;
-            break;
-          default: break;
-        }
-        nownow = key;
-        nownow += "          ";
-        OLED.write(1, nownow.c_str()) ;       
-      }
-    }
-    rtcSet.setHour(month);
-    rtcSet.setMinute(day);
-    rtcSet.setSecond(year);
-    delay(500);
-    OLED.clearAll();
-    nownow = "Time is: ";
-    nownow += getTimeStr();
-    nownow += " ";
-    OLED.write(0, nownow.c_str());
-    delay(3000);
-    OLED.clearAll();
-   }
-
-   /**************************************************************************/
-   // Program new rotations value
-   /**************************************************************************/
-   if(button == '*'){
-    if (debug) {
-      Serial.print(F("*"));
-      Serial.println();
-    }
-    reprintDisplay = true;
-    const String errorRow1 = "Error,0-9,* only   ";
-    const String errorRow2 = "Try again...       ";
-    const String rotConst = "Rotations: ";
-    const byte C_ten = 10;
-    byte val;
-    String rotAsk;
-    rotAsk.reserve(15);
-    OLED.clearAll();
-    for (j=1;j<5;j++){
-      OLED.write(0, "Enter Rotations   ");
-      OLED.write(1, "As XX*X, Eg 07*5  ");
-      nownow = rotConst;
-      nownow += key;
-      nownow += "       ";
-      OLED.write(2, nownow.c_str());
-      key[j] = keypad.waitForKey();
-      val = keyToInt(key[j]);
-      // Bad entry, tell the tail and let them try again
-      if ((val > C_NotNum) and (val != C_Asterisk)){
-        OLED.clearAll();
-        OLED.write(0, errorRow1.c_str());
-        OLED.write(1, errorRow2.c_str());
-        for (byte mm=0;mm<9;mm++) {
-          key[mm] = 0x20;
-        }
-        j=0;
-        delay(3000);
-        OLED.clearAll();
-      }
-      else{
+      resetWriteLine();
+      memcpy_P(writeLine, front, sizeof(front) - 1);      // Nix null char
+      writeLine[10] = index[0];
+      memcpy_P(writeLine + 11, back, sizeof(back) - 1);      // Nix null char
+      OLED.writeLineStream(0, writeLine);
+      
+      byte hrCheck = 0;
+      char feed[9] = {0x20};
+      bool error = false;
+      for (byte j = 0; j < 5; j++) {
+        feed[j] = waitForKeyWithWDT();
+        val = keyToInt(feed[j]);
         switch (j) {
-          case 1: rotations = val * C_ten; break;
-          case 2: rotations = rotations + val; break;
-          case 3: 
-            // Check to see if we get a decimal, aka *
-            if (val != C_Asterisk) {
-              // Error, invalid character sent
-              OLED.clearAll();
-              OLED.write(0, "Not an Astrisk     ");
-              OLED.write(1, errorRow2.c_str());
-              for (byte mm=0;mm<9;mm++) {
-                key[mm] = 0x20;
-              }
-              j=0;
-              delay(3000);
-              OLED.clearAll();        
+          case 0: {
+            if (val == 2) {
+              hrCheck = 1;
             }
-            else{
-              key[3] = '.';
-              break;
-            }           
-            //break;
-          case 4: rotations = rotations + (float)val/C_ten; break;
-          default: break;
+            else if (val > 2) {
+              error = true;
+            }
+            break;
+          }
+          case 1: {
+            feed[j+1] = ':';
+            j++;
+            if (val > 3 && hrCheck == 1) {
+              error = true;   
+            }
+            break;
+          }
+          case 3: {
+            if (val > 5) {
+              error = true;       
+            }
+            break;   
+          }     
+          case 4: {
+            if (val > 9) {
+              error = true;        
+            }
+            break;  
+          }
+        } 
+        // Check if an invalid entry was provided
+        if (error == true) {
+          OLED.clearAll();
+          OLED.writeLineStream(0, F("Invalid Time. Was:"));
+          OLED.writeLineStream(1, feed);
+          safeDelay(1000);
+          
+          OLED.clearAll();
+          resetWriteLine();
+          memcpy_P(writeLine, front, sizeof(front) - 1);      // Nix null char
+          memcpy(writeLine + 10, index, 1); // Nix null char
+          memcpy_P(writeLine + 11, back, sizeof(back) - 1);      // Nix null char
+          OLED.writeLineStream(0, writeLine);
+          memset(feed, 0x20, sizeof(feed));
+          j=0;
+          error = false;       
         }
-        nownow = rotConst;
-        nownow += key;
-        nownow += "       ";
-        OLED.write(2, nownow.c_str());  
+
+        // Show what was entered
+        OLED.writeLineStream(1, feed);
+      }
+      Serial.println(F("Time check passed"));
+      // Append time in seconds and null char for string formatting
+      feed[5] = ':';
+      feed[6] = '0';
+      feed[7] = '0';
+      feed[8] = '\0';
+      if(index[0] == '1'){
+        if (memcmp(feed, feed1, sizeof(feed1)) != 0) {
+        memcpy(feed1, feed, sizeof(feed));
+          writeStringToEEPROM(C_EepromFeed1Addr, feed1, sizeof(feed1));
+      }
+      }
+      else if (index[0] == '2') {
+        if (memcmp(feed, feed2, sizeof(feed2)) != 0) {
+        memcpy(feed2, feed, sizeof(feed));
+          writeStringToEEPROM(C_EepromFeed2Addr, feed2, sizeof(feed2));
+      }
+      }
+      if (debug) {
+        if (index[0] == '1') {Serial.println(feed1);}
+        else {Serial.println(feed2);}
+      }
+      safeDelay(1000);
+      OLED.clearAll();
+    }
+    /***************************************************************************/
+    // Show time and Date
+    /***************************************************************************/
+    if(button == 'D'){
+      if (debug) {
+        Serial.println(F("D"));
+      }
+      reprintDisplay = true;
+      byte exit = 0;
+      bool runSplash = true;
+      while (exit == 0) {
+        if (runSplash == true) {
+          OLED.clearAll();
+          resetWriteLine();
+          memcpy_P(writeLine, PSTR("Debug Mode:"), 11);      // Nix null char
+          writeLine[12] = (debug == true) ? '1' : '0';
+          OLED.writeLineStream(0, writeLine);
+          OLED.writeLineStream(2, F("Use Cheatsheet"));
+        }
+
+        char debugButton = waitForKeyWithWDT();
+        if (debugButton == 'D') {  
+          runSplash = true; 
+          if (debug == false) {
+            Serial.println(F("Debug mode active"));
+            debug = true;
+          }
+          else {
+            debug = false;
+            setDebug = 0;
+            Serial.println(F("Debug mode no longer active."));
+            Serial.println();
+          }
+        }
+        else if (debugButton == '1') {
+          exit = 1;
+        }
+        else if (debugButton == '2') {
+          runSplash = false;
+          switch (useRTCTemp) {
+            case 0: 
+              useRTCTemp = 1;
+              EEPROM.update(C_EepromTempSrcAddr, useRTCTemp);
+              OLED.clearLine(1);
+              OLED.writeLineStream(3, F("Temp SRC: RTC"));
+              safeDelay(1000);
+              OLED.clearLine(3);
+              break;
+            case 1: 
+              useRTCTemp = 2;
+              EEPROM.update(C_EepromTempSrcAddr, useRTCTemp);
+              OLED.clearLine(1);
+              OLED.writeLineStream(3, F("Temp SRC: TMP100"));
+              safeDelay(1000);
+              OLED.clearLine(3);
+              break;
+            case 2:
+              useRTCTemp = 0;
+              EEPROM.update(C_EepromTempSrcAddr, useRTCTemp);
+              OLED.clearLine(1);
+              OLED.writeLineStream(3, F("Temp SRC: TMP36"));
+              safeDelay(1000);
+              OLED.clearLine(3);
+              break;
+            default:
+              useRTCTemp = 3;
+              EEPROM.update(C_EepromTempSrcAddr, useRTCTemp);
+              OLED.clearLine(1);
+              OLED.writeLineStream(3, F("Temp SRC: TMP36"));
+              safeDelay(1000);
+              OLED.clearLine(3);
+              break;
+          }
+        }
+        else if (debugButton == '3') {
+          runSplash = false;
+          switch (htrControlButton) {
+            case 0: {
+              EHeater = false; 
+              eHeaterStatus();
+              htrControlButton++;
+              break;
+            }
+            case 1: {
+              EHeater = true;
+              digitalWrite(htrPin, HIGH);
+              htrStatus = true;
+              eHeaterStatus();
+              htrControlButton++; 
+              break; 
+            }       
+            case 2: {
+              digitalWrite(htrPin, LOW);
+              htrStatus = false;
+              eHeaterStatus();
+              htrControlButton = 0;
+              break;
+            }
+          }
+          safeDelay(1000);
+          OLED.clearLine(1);
+          OLED.clearLine(3);
+        }
+        else if (debugButton == '4') {
+          runSplash = true;
+          Serial.println();
+          OLED.writeLineStream(1, F("Printed Space"));
+          safeDelay(1000);
+          OLED.clearLine(1);
+          OLED.clearLine(3);
+        }
+        else if (debugButton == '5') {
+          runSplash = false;
+          int rotCheck = 0;
+          EEPROM.get(C_EepromRotationsAddr, rotCheck);
+          char tempRot[5];
+          tempRot[0] = (rotCheck / 100) % 10 + '0' ;
+          tempRot[1] = (rotCheck / 10) % 10 + '0' ;
+          tempRot[2] = '.';
+          tempRot[3] = (rotCheck % 10) + '0' ;
+          tempRot[4] = '\0';
+          resetWriteLine();
+          memcpy_P(writeLine, PSTR("Rotations:"), 10);
+          memcpy(writeLine + 11, tempRot, sizeof(tempRot) - 1);
+          OLED.writeLineStream(1, writeLine);
+          safeDelay(1000);
+          OLED.clearLine(1);
+          OLED.clearLine(3);
+        }
+        else if (debugButton == '6') {
+          runSplash = false;
+          char htrSPChar[3] = {0x20, 0x20, 0x00};
+          byte val;
+            byte keyCnt = 2;
+          for (byte i=0;i<keyCnt;i++) {
+            OLED.writeLineStream(1, F("Enter HTR Setpoint."));
+            OLED.writeLineStream(3, htrSPChar);
+            htrSPChar[i] = waitForKeyWithWDT();
+            val = keyToInt(htrSPChar[i]);
+            // Bad entry, tell the tail and let them try again
+            if (val > C_NotNum){
+              OLED.clearAll();
+              OLED.writeLineStream(0, (const __FlashStringHelper*)errorRow1);
+              OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+              j=0;
+              memset(key, 0x20, sizeof(key));
+              safeDelay(1000);
+            }
+            else {
+              switch (i) {
+                // Store in 1/10th F per bit
+                case 0: {heaterSetpoint = val * 100; break;}
+                case 1: {heaterSetpoint = heaterSetpoint + (val * 10); break;}
+              }
+            }
+          }
+          OLED.writeLineStream(1, F("Enter HTR Setpoint."));
+          OLED.writeLineStream(3, htrSPChar);
+          safeDelay(1000);
+          OLED.clearLine(1);
+          OLED.clearLine(3);
+          EEPROM.put(C_EepromHTRSetAddr, heaterSetpoint);
+          Serial.println(F("Saved htrSetPoint Value to EEPROM"));
+        }
+        else if (debugButton == '7') {
+          runSplash = false;
+          int setPoint = 0;
+          EEPROM.get(C_EepromHTRSetAddr, setPoint);
+          Serial.println(setPoint);
+          resetWriteLine();
+          memcpy_P(writeLine, PSTR("HTR SP is:"), 10);
+          formatTemp(charTemp, setPoint, sizeof(charTemp));
+          memcpy(writeLine + 12, charTemp, sizeof(charTemp) - 1);
+          OLED.writeLineStream(1, writeLine);
+          Serial.print(F("HTR Set Point: "));
+          Serial.println(setPoint);
+          safeDelay(1000);
+          OLED.clearLine(1);
+          OLED.clearLine(3);
+        }
+        else {
+          runSplash = false;
+        }
       }
     }
-    Serial.print(rotConst);
-    Serial.println(rotations, DEC);
-    EEPROM.put(C_EepromRotationsAddr, rotations);
-    delay(500);
-    EEPROM.get(C_EepromRotationsAddr, rotations);
-    OLED.clearAll();
-    rotAsk = rotConst;
-    rotAsk += String(rotations, DEC);
-    rotAsk += "  ";
-    OLED.write(0, rotAsk.c_str());
-    Serial.print(rotConst);
-    Serial.println(rotations, DEC);
-    delay(3000);
-    OLED.clearAll();
-   }
 
-   /**************************************************************************/
-   // If its the first feeding time
-   /**************************************************************************/
-   if (feed1.substring(1,9) == sTime)
-   {  
-    stepper.enable();
-    stepper.rotate(360*rotations);
-    stepper.disable();
-    delay(1000);
-   } 
-   if (feed2.substring(1,9) == sTime)
-   { 
-    stepper.enable();
-    stepper.rotate(360*rotations);
-    stepper.disable();
-    delay(1000);
-   } 
-   //Report button pressed
-   if (button != '*' && button != NULL){
-    Serial.print("Who the heck pushed ");
-    Serial.println(button);
-   }
-   delay(200); // Maybe we don't need to look that often...
+    /***************************************************************************/
+    // Run Motor once
+    /***************************************************************************/
+    if(button == 'C'){  // 'C'
+      if (debug) {
+        Serial.println(F("C"));
+      }
+      reprintDisplay = true;
+      OLED.clearAll();
+      OLED.writeLineStream(0, F("Running Motor..."));
+      stepperStart((rotations * C_STEPS_PER_ROT) / 10, true);
+    } 
+
+    /***************************************************************************/
+    // Set the Time
+    /***************************************************************************/
+    if(button == '#'){
+      if (debug) {
+        Serial.print(F("#"));
+        Serial.println();
+      }
+      reprintDisplay = true;
+
+      byte val = 0, year = 0, month = 0, day = 0;
+      byte monthCheck = 0, dayCheck = 0, hrCheck2 = 0;
+      OLED.clearAll();
+      for (j=1;j<9;j++){    
+        OLED.writeLineStream(0, (const __FlashStringHelper*)dateAsk);
+        key[j] = waitForKeyWithWDT();
+        val = keyToInt(key[j]);
+        // Bad entry, tell the tail and let them try again
+        if (val > C_NotNum){
+          OLED.clearAll();
+          OLED.writeLineStream(0, (const __FlashStringHelper*)errorRow1);
+          OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+          j=0;
+          memset(key, 0x20, sizeof(key));
+          safeDelay(1000);
+        }
+        else{
+          switch (j){
+            case 1: {
+              month = val * 10;
+              if (val > 1) {
+                OLED.clearAll();
+                OLED.writeLineStream(0, (const __FlashStringHelper*)errorRow1);
+                OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+                j=0;
+                memset(key, 0x20, sizeof(key));
+                safeDelay(1000);
+                break;
+              }
+              else if (val == 1) {
+                monthCheck = 1;
+                break;
+              }
+              else {
+                Serial.println(monthCheck);
+                break;
+              }
+            }
+            case 2: {// and 3
+              // Calculate the full month, put a colon on the LCD and double increment the count
+              month = month + val; 
+              key[3] = '/';            
+              j++;
+              if (val > 2 && monthCheck == 1) {
+                OLED.clearAll();
+                OLED.writeLineStream(0, (const __FlashStringHelper*)errorRow1);
+                OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+                j=0;
+                memset(key, 0x20, sizeof(key));
+                safeDelay(1000);
+                break;
+              }
+              else if (val == 0 && monthCheck == 0) {
+                OLED.clearAll();
+                OLED.writeLineStream(0, (const __FlashStringHelper*)errorRow1);
+                OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+                j=0;
+                memset(key, 0x20, sizeof(key));
+                safeDelay(1000);
+                break;
+              }
+              else {
+                break;
+              }
+            }
+            case 4: {
+              day = val * 10;
+              if (val > 3) {
+                OLED.clearAll();
+                OLED.writeLineStream(0, (const __FlashStringHelper*)errorRow1);
+                OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+                j=0;
+                memset(key, 0x20, sizeof(key));
+                monthCheck = 0;
+                safeDelay(1000);
+                break;
+              }
+              else if (val == 3) {
+                dayCheck = 1;
+                break;
+              }
+              else {
+                break;
+              }
+            }
+            case 5: {// and 6
+              // Calculate the full day, put a colon on the LCD and double increment the count
+              day = day + val;  
+              key[6] = '/';
+              key[8] = 0x20;  
+              j++;
+              if (val > 1 && dayCheck == 1) {
+                OLED.clearAll();
+                OLED.writeLineStream(0, (const __FlashStringHelper*)errorRow1);
+                OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+                j=0;
+                memset(key, 0x20, sizeof(key));
+                monthCheck = 0;
+                safeDelay(1000);
+                break;
+              }
+              else {
+                break;
+              }
+            }
+            case 7: {
+              year = val * 10; break;
+              key[8] = 0x20;
+              break;
+            }
+            case 8: {
+              year = year + val; break;
+              break;
+            }
+            default: {break;}
+          }  
+          OLED.writeLineStream(1, key) ;
+          Serial.print(F("Month: "));
+          Serial.println(month);
+          Serial.print(F("Day: ")); 
+          Serial.println(day);
+          Serial.print(F("Year: ")); 
+          Serial.println(year);     
+        }
+      }
+      dayCheck = 0;
+      rtcSet.setDate(day);
+      rtcSet.setMonth(month);
+      rtcSet.setYear(year);
+      safeDelay(500);
+      OLED.clearAll();
+      // Get and report the updated value
+      getDateStr(dateNow, sizeof(dateNow));
+      resetWriteLine();
+      memcpy_P(writeLine, PSTR("Date is:"), 8);
+      memcpy(writeLine + 9, dateNow, sizeof(dateNow) - 1);
+      OLED.writeLineStream(1, writeLine);
+      safeDelay(3000);
+
+      /************************** GET THE TIME NOW *****************************/
+      memset(key, 0x20, sizeof(key));
+      OLED.clearAll();
+
+      safeDelay(500);
+      for (j=1;j<9;j++){
+        OLED.writeLineStream(0, (const __FlashStringHelper*)timeAsk);
+        Serial.println(timeAsk);
+        key[j] = waitForKeyWithWDT();
+        val = keyToInt(key[j]);
+        // Bad entry, tell the tail and let them try again
+        if (val > C_NotNum){;
+          OLED.clearAll();
+          OLED.writeLineStream(0, (const __FlashStringHelper*)errorRow1);
+          OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+          safeDelay(3000);
+          j=0;
+          memset(key, 0x20, sizeof(key));
+        }
+        else{
+          switch (j){
+            case 1: {
+              month = val * 10;
+              key[8] = 0x20;
+              if (val > 2) {
+                OLED.clearAll();
+                OLED.writeLineStream(0, (const __FlashStringHelper*)errorRow1);
+                OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+                j=0;
+                memset(key, 0x20, sizeof(key));
+                safeDelay(1000);
+                break;
+              }
+              else if (val == 2) {
+                hrCheck2 = 1;
+                break;
+              }
+              else {
+                break;
+              }
+            }
+            case 2: {// and 3
+              // Calculate the full month, put a colon on the LCD and double increment the count
+              month = month + val; 
+              key[3] = ':';
+              j++;
+              if (val > 3 && hrCheck2 == 1) {
+                OLED.clearAll();
+                OLED.writeLineStream(0, (const __FlashStringHelper*)errorRow1);
+                OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+                j=0;
+                memset(key, 0x20, sizeof(key));
+                safeDelay(1000);
+                break;
+              }
+              else {
+                break;
+              }
+            }
+            case 4: {
+              day = val * 10;
+              if (val > 5) {
+                OLED.clearAll();
+                OLED.writeLineStream(0, (const __FlashStringHelper*)errorRow1);
+                OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+                j=0;
+                memset(key, 0x20, sizeof(key));
+                hrCheck2 = 0;
+                safeDelay(1000);
+                break;
+              }
+              else {
+                break;
+              }
+            }
+            case 5: {// and 6
+              // Calculate the full month, put a colon on the LCD and double increment the count
+              day = day + val;  
+              key[6] = ':';
+              j++;
+              key[8] = 0x20;
+              break;
+            }
+            case 7: {
+              year = val * 10;
+              if (val > 5) {
+                OLED.clearAll();
+                OLED.writeLineStream(0, (const __FlashStringHelper*)errorRow1);
+                OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+                j=0;
+                memset(key, 0x20, sizeof(key));
+                hrCheck2 = 0;
+                safeDelay(1000);
+                break;
+              }
+              else {
+                break;
+              }
+            }
+            case 8: {
+              year = year + val;
+              break;
+            }
+            default: {break;}
+          }
+          OLED.writeLineStream(1, key) ;       
+        }
+      }
+      rtcSet.setHour(month);
+      rtcSet.setMinute(day);
+      rtcSet.setSecond(year);
+      safeDelay(500);
+      OLED.clearAll();
+      resetWriteLine();
+      memcpy_P(writeLine, PSTR("Time is:"), 8);
+      memcpy(writeLine + 9, timeNow, sizeof(timeNow) - 1);
+      OLED.writeLineStream(1, writeLine);
+      safeDelay(3000);
+      OLED.clearAll();
+    }
+
+    /**************************************************************************/
+    // Program new rotations value
+    /**************************************************************************/
+    // TODO: Add display for current rotations count
+    // TODO: Add escape key option, '#'?
+    if(button == '*'){
+      if (debug) {
+        Serial.print(F("*"));
+        Serial.println();
+      }
+      reprintDisplay = true;
+
+      const byte C_ten = 10;
+      byte val;
+      OLED.clearAll();
+      for (j=1;j<5;j++){
+        OLED.writeLineStream(0, F("Enter Rotations"));
+        OLED.writeLineStream(1, F("As XX*X, Eg 07*5"));
+        resetWriteLine();
+        memcpy_P(writeLine, rotConst, sizeof(rotConst) - 1);
+        memcpy(writeLine + 11, key, sizeof(key) - 1);
+        OLED.writeLineStream(2, writeLine);
+
+        key[j] = waitForKeyWithWDT();
+        val = keyToInt(key[j]);
+        // Bad entry, tell the tail and let them try again
+        if ((val > C_NotNum) and (val != C_Asterisk)){
+          OLED.clearAll();
+          OLED.writeLineStream(0, (const __FlashStringHelper*)errorRow1);
+          OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+          memset(key, 0x20, sizeof(key));
+          j=0;
+          safeDelay(3000);
+          OLED.clearAll();
+        }
+        else{
+          switch (j) {
+            // Store in 1/10th rotation per bit
+            case 1: rotations = val * C_ten * C_ten; break;
+            case 2: rotations = rotations + (val * C_ten); break;
+            case 3: 
+              // Check to see if we get a decimal, aka *
+              if (val != C_Asterisk) {
+                // Error, invalid character sent
+                OLED.clearAll();
+                OLED.writeLineStream(0, F("Not an Astrisk"));
+                OLED.writeLineStream(1, (const __FlashStringHelper*)errorRow2);
+                memset(key, 0x20, sizeof(key));
+                j=0;
+                safeDelay(3000);
+                OLED.clearAll();        
+              }
+              else{
+                key[3] = '.';
+              }           
+              break;
+            case 4: rotations = rotations + val; break;
+            default: break;
+          }
+          resetWriteLine();
+          memcpy_P(writeLine, rotConst, sizeof(rotConst) - 1);
+          memcpy(writeLine + 11, key, sizeof(key) - 1);
+          OLED.writeLineStream(2, writeLine);
+        }
+      }
+      EEPROM.put(C_EepromRotationsAddr, rotations);
+      OLED.clearAll();
+      char tempRot[5];
+      tempRot[0] = (rotations / 100) % 10 + '0';
+      tempRot[1] = (rotations / 10) % 10 + '0';
+      tempRot[2] = '.';
+      tempRot[3] = (rotations % 10) + '0';
+      tempRot[4] = '\0';
+      resetWriteLine();
+      memcpy_P(writeLine, rotConst, sizeof(rotConst) - 1);
+      memcpy(writeLine + 11, tempRot, sizeof(tempRot) - 1);
+      OLED.writeLineStream(0, writeLine);
+      Serial.print((__FlashStringHelper*)rotConst);
+      Serial.println(rotations / 10, DEC);
+      safeDelay(3000);
+      OLED.clearAll();
+    }
+
+    /**************************************************************************/
+    // Check if its feeding time
+    /**************************************************************************/
+    if (memcmp(feed1, timeNow, 8) == 0)
+    {  
+      stepperStart((rotations * C_STEPS_PER_ROT) / 10, true);
+    } 
+    if (memcmp(feed2, timeNow, 8) == 0)
+    { 
+      stepperStart((rotations * C_STEPS_PER_ROT) / 10, true);
+    } 
+
+    //Report button pressed
+    if (button != '*' && button != '\0'){
+      Serial.print(F("Who the heck pushed "));
+      Serial.println(button);
+    }
+    safeDelay(200); // Maybe we don't need to look that often...
+  }
 } 
  
-char* getTimeStr()
+void getTimeStr(char buffer[], size_t len)
 {
-  static char output[8] = "xxxxxxxx";
   DateTime t;
   const byte zeroOffset = 48; // ascii zero
   const byte tensFactor = 10;
 
-  t=rtcRead.now();
-  if (t.hour() < tensFactor) {
-    output[0]=zeroOffset;
-  }
-  else{
-    output[0]=char((t.hour() / tensFactor) + zeroOffset);
-  }
-  output[1]=char((t.hour() % tensFactor) + zeroOffset);
-  output[2]=58;
-  if (t.minute() < tensFactor) {
-    output[3]=zeroOffset;
+  if (len >= 9) {
+    t=rtcRead.now();
+    if (t.hour() < tensFactor) {
+      buffer[0]=zeroOffset;
+    }
+    else{
+      buffer[0]=char((t.hour() / tensFactor) + zeroOffset);
+    }
+    buffer[1]=char((t.hour() % tensFactor) + zeroOffset);
+    buffer[2]=58;
+    if (t.minute() < tensFactor) {
+      buffer[3]=zeroOffset;
+    }
+    else {
+      buffer[3]=char((t.minute() / tensFactor) + zeroOffset);
+    }
+    buffer[4]=char((t.minute() % tensFactor) + zeroOffset);
+    buffer[5]=58;
+    if (t.second() < tensFactor){
+      buffer[6]=zeroOffset;
+    }
+    else {
+      buffer[6]=char((t.second() / tensFactor) + zeroOffset);
+    }
+    buffer[7]=char((t.second() % tensFactor) + zeroOffset);
+    buffer[8]=0;
+    if (debug) {
+      Serial.print(buffer);
+      Serial.println();
+    }
   }
   else {
-    output[3]=char((t.minute() / tensFactor) + zeroOffset);
+    Serial.println(F("Error in getTimeStr: Size of buffer < 8"));
   }
-  output[4]=char((t.minute() % tensFactor) + zeroOffset);
-  output[5]=58;
-  if (t.second() < tensFactor){
-    output[6]=zeroOffset;
-  }
-  else {
-    output[6]=char((t.second() / tensFactor) + zeroOffset);
-  }
-  output[7]=char((t.second() % tensFactor) + zeroOffset);
-  output[8]=0;
-  if (debug) {
-    Serial.print(output);
-    Serial.println();
-  }
-  return (char*)&output;
+  return;
 }
 
-char* getDateStr()
+void getDateStr(char buffer[], size_t len)
 {
-  static char output[8] = "xxxxxxxx";
   byte val;
   bool boolFlag ;
   const byte divider = 0x2F; // ascii slash
   const byte zeroOffset = 48; // ascii zero
-  const byte thousandFactor = 1000;
-  const byte hundredFactor = 100;
   const byte tensFactor = 10;
 
-  val = rtcSet.getMonth(boolFlag);
-  if (val<tensFactor){
-    output[0]=zeroOffset;
+  if (len >= 9) {
+    val = rtcSet.getMonth(boolFlag);
+    if (val<tensFactor){
+      buffer[0]=zeroOffset;
+    }
+    else {
+      buffer[0]=char((val / tensFactor) + zeroOffset);
+    }
+    buffer[1]=char((val % tensFactor) + zeroOffset);
+    buffer[2]=divider;
+    val = rtcSet.getDate();
+    if (val < tensFactor){
+      buffer[3]=zeroOffset;
+    }
+    else {
+      buffer[3]=char((val / tensFactor) + zeroOffset);
+    }
+    buffer[4]=char((val % tensFactor) + zeroOffset);
+    buffer[5]=divider;
+    val = rtcSet.getYear();
+    if (val < tensFactor){
+      buffer[6]=zeroOffset;
+    }
+    else {
+      buffer[6]=char((val / tensFactor) + zeroOffset);
+    }
+    buffer[7]=char((val % tensFactor) + zeroOffset);
+    buffer[8] = '\0';
+    if (debug) {
+      Serial.print(buffer);
+      Serial.println();
+    }
   }
   else {
-    output[0]=char((val / tensFactor) + zeroOffset);
+    Serial.println(F("Error in getDateStr: Size of buffer < 8"));
   }
-  output[1]=char((val % tensFactor) + zeroOffset);
-  output[2]=divider;
-  val = rtcSet.getDate();
-  if (val < tensFactor){
-    output[3]=zeroOffset;
-  }
-  else {
-    output[3]=char((val / tensFactor) + zeroOffset);
-  }
-  output[4]=char((val % tensFactor) + zeroOffset);
-  output[5]=divider;
-  val = rtcSet.getYear();
-  Serial.println(val);
-  if (val < tensFactor){
-    output[6]=zeroOffset;
-  }
-  else {
-    output[6]=char((val / tensFactor) + zeroOffset);
-  }
-  output[7]=char((val % tensFactor) + zeroOffset);
-  if (debug) {
-    Serial.print(output);
-    Serial.println();
-  }
-  return (char*)&output;
+  return;
 }
 
 byte keyToInt(char key)
 {
-  byte val ;
-  switch (key) {
-    case '0': val = 0; break;
-    case '1': val = 1; break;
-    case '2': val = 2; break;
-    case '3': val = 3; break;
-    case '4': val = 4; break;
-    case '5': val = 5; break;
-    case '6': val = 6; break;
-    case '7': val = 7; break;
-    case '8': val = 8; break;
-    case '9': val = 9; break;
-    case 'A': val = 10; break;
-    case 'B': val = 11; break;
-    case 'C': val = 12; break;
-    case 'D': val = 13; break;
-    case '*': val = 14; break;
-    case '#': val = 15; break;
-    default: val = 99 ; break;
+  byte val;
+  if (key > '/' && key < ':') {
+    val = key - '0';
+  }
+  else {
+    switch (key) {
+      case 'A': val = 10; break;
+      case 'B': val = 11; break;
+      case 'C': val = 12; break;
+      case 'D': val = 13; break;
+      case '*': val = 14; break;
+      case '#': val = 15; break;
+      default: val = 99 ; break;
+    }
   }
   return val;
 }
 
-void writeStringToEEPROM(int addrOffset, const String &strToWrite)
+void writeStringToEEPROM(int addrOffset, char* strToWrite, size_t len)
 {
-  byte len = strToWrite.length();
-  EEPROM.write(addrOffset, len);
+  EEPROM.update(addrOffset, len);
+  addrOffset++;
   for (int i = 0; i < len; i++)
   {
-    EEPROM.write(addrOffset + 1 + i, strToWrite[i]);
+    EEPROM.update(addrOffset + i, strToWrite[i]);
   }
 }
 
-String readStringFromEEPROM(int addrOffset)
+void readStringFromEEPROM(int addrOffset, char* buffer, size_t len)
 {
-  int newStrLen = EEPROM.read(addrOffset);
-  char data[newStrLen + 1];
-  for (int i = 0; i < newStrLen; i++)
-  {
-    data[i] = EEPROM.read(addrOffset + 1 + i);
+  byte storedLen = EEPROM.read(addrOffset);
+  addrOffset++;
+  if (storedLen == 0xFF || storedLen == 0 || storedLen > len) {
+    buffer[0] = '\0';
+    return;
   }
-  data[newStrLen] = '\0';
-  return String(data);
+
+  for (byte i = 0; i < storedLen; i++) {
+    buffer[i] = EEPROM.read(addrOffset + i);
+  }
 }
 
 signed int getTemp()
 {
-  float raw = analogRead(analogPin);
-  float read = (analogRead(analogPin) * 0.49);
-  int roundedRead = ceil(read);
-  signed int CTemp = 0;
-  if (roundedRead > 50) {
-    //Add difference between read value and 50 onto CTemp
-    CTemp = CTemp + (roundedRead - 50);
-  }
-  else if (roundedRead < 50) {
-    //Subtract difference between 50 and read value from CTemp
-    CTemp = CTemp - (50 - roundedRead);
-  }
-  else {
-    //Do Nothing because temp is in fact 0C
-  }
-  return ((CTemp * 1.8) + 32);
+  analogRead(A0);  // discard first read after reference change
+
+  long adc = analogRead(analogPin);
+
+  // Convert ADC to millivolts (1.1V reference)
+  long mV = (adc * 1100L) / 1023L;
+
+  // Convert to °C
+  long celsius = (mV - 500L) / 10L;
+
+  // Convert to °F × 10
+  long fx10 = (celsius * 18L) + 320L;
+
+  return (int)fx10;
 }
+
 void eHeaterStatus() 
 {
-  String nownow2 = "";
-  nownow2 = "EHeater: ";
-  nownow2 += EHeater;
-  nownow2 += "         ";
-  OLED.write(1, nownow2.c_str());
-  nownow2 = "HTR: ";
-  nownow2 += htrStatus;
-  nownow2 += "             ";
-  OLED.write(3, nownow2.c_str());
+  OLED.clearLine(1);
+  resetWriteLine();
+  memcpy_P(writeLine, PSTR("EHeater:"), 8);
+  writeLine[10] = EHeater ? '1' : '0';
+  OLED.writeLineStream(1, writeLine);
+  
+  OLED.clearLine(3);
+  resetWriteLine();
+  memcpy_P(writeLine, PSTR("HTR:"), 4);
+  writeLine[10] = htrStatus ? '1' : '0';
+  OLED.writeLineStream(3, writeLine);
+}
+
+// Format a 1/10th degree per bit message into 5 char
+void formatTemp(char buffer[], int value, size_t len)
+{
+  if (len < 5) return;
+  int absVal = abs(value);
+
+  buffer[0] = (value < 0) ? '-' : '+';
+  buffer[1] = (absVal / 1000) % 10 + '0';
+  buffer[2] = (absVal / 100)  % 10 + '0';
+  buffer[3] = (absVal / 10)   % 10 + '0';
+  buffer[4] = '\0';
+
+  if (buffer[1] == '0') {
+    buffer[1] = buffer[0];
+    buffer[0] = ' ';
+  }
+}
+
+void updateTemperature() {
+    int newTemp = getTemp();
+    filteredTemp += ((long)newTemp - filteredTemp) >> TEMP_FILTER_SHIFT;
+    temperature = int(filteredTemp);
+}
+
+void resetWriteLine()
+{
+  memset(writeLine, 0x20, sizeof(writeLine));
+  writeLine[sizeof(writeLine) -1] = '\0';
+}
+
+// ChatGPT below here
+char waitForKeyWithWDT()
+{
+    char k = NO_KEY;
+    while (k == NO_KEY)
+    {
+        k = keypad.getKey();
+        wdt_reset();      // keep watchdog alive
+    }
+    return k;
+}
+
+void safeDelay(unsigned long ms)
+{
+    unsigned long start = millis();
+    while (millis() - start < ms)
+    {
+        wdt_reset();
+    }
+}
+
+void setupStepperTimer()
+{
+    cli();  // disable interrupts
+
+    TCCR1A = 0;              // normal port operation
+    TCCR1B = 0;
+
+    TCCR1B |= (1 << WGM12);  // CTC mode
+    TCCR1B |= (1 << CS11);   // prescaler 8
+
+    OCR1A = 1999;            // 16MHz / 8 / (1999+1) = 1000 Hz
+
+    sei();  // enable interrupts
+}
+
+ISR(TIMER1_COMPB_vect)
+{
+    if (!stepperRunning)
+        return;
+
+    stepsRemaining--;
+
+    if (stepsRemaining <= 0)
+    {
+        stepperRunning = false;
+
+        // Disable interrupt
+        TIMSK1 &= ~(1 << OCIE1B);
+
+        // Stop hardware toggling
+        TCCR1A &= ~(1 << COM1B0);
+
+        *SLEEP_PORT &= ~SLEEP_BITMASK;       // Sleep LOW
+    }
+}
+
+// Revised Stepper Functions that are non-blocking
+void setStepperSpeed(uint16_t stepsPerSecond)
+{
+    if (stepsPerSecond == 0) return;
+
+    cli();
+    uint32_t ocr = (F_CPU / (2UL * 8UL * stepsPerSecond)) - 1;
+    OCR1A = (uint16_t)ocr;
+    sei();
+}
+
+void stepperStart(long steps, bool direction)
+{
+    if (steps <= 0) return;
+
+    cli();
+    stepsRemaining = steps * 2;   // 2 toggles per step
+    stepperRunning = true;
+
+    digitalWrite(dirPin, direction);
+    *SLEEP_PORT |= SLEEP_BITMASK;   // Sleep HIGH
+
+    // CTC mode (TOP = OCR1A)
+    TCCR1B |= (1 << WGM12);
+
+    // Toggle OC1B on Compare Match
+    TCCR1A |= (1 << COM1B0);
+
+    TCNT1 = 0;
+
+    // Enable interrupt on Compare B
+    TIMSK1 |= (1 << OCIE1B);
+    sei();
+}
+
+void stepperStop()
+{
+    cli();
+    stepperRunning = false;
+
+    TIMSK1 &= ~(1 << OCIE1B);   // disable COMPB interrupt
+    TCCR1A &= ~(1 << COM1B0);   // stop OC1B toggle
+
+    *SLEEP_PORT &= ~SLEEP_BITMASK;  // sleep LOW (fast port write)
+    sei();
 }
